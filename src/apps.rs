@@ -283,9 +283,10 @@ pub fn close(handle: isize) {
     }
 }
 
-/// Opens a program, a shortcut or a Store app. Can take a while.
+/// Opens a program, a shortcut, a Store app or a file, like a double-click. Can
+/// take a while.
 pub fn open(target: &str) -> bool {
-    let result = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };
+    let result = unsafe { ShellExecuteW(None, windows::core::PCWSTR::null(), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };
     result.0 as isize > 32
 }
 
@@ -426,6 +427,14 @@ fn pin_from_file(path: &str) -> Option<Pin> {
     unsafe {
         let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
         read_pin(&item).ok()
+    }
+}
+
+/// Where a shortcut leads.
+pub fn target_of(link: &str) -> Option<String> {
+    unsafe {
+        let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(link), None).ok()?;
+        item.GetString(&PKEY_Link_TargetParsingPath).map(take_string).ok()
     }
 }
 

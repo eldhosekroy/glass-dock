@@ -1,5 +1,5 @@
 //! The dock: what is on it, where it goes, how it reacts and how it is drawn.
-//! It also passes events on to the menu bar and the Launchpad (dock/top.rs), and
+//! It also passes events on to the menu bar and the Start menu (dock/top.rs), and
 //! to the settings window (dock/app.rs).
 
 use crate::app::AppWindow;
@@ -9,7 +9,6 @@ use crate::bar::{Bar, Part, Status};
 use crate::genie::Genie;
 use crate::gfx::*;
 use crate::icons::{self, Icon};
-use crate::launch::Launch;
 use crate::menus::{self, Front};
 use crate::motion::*;
 use crate::notes;
@@ -18,10 +17,12 @@ use crate::panel::{Panel, PanelKind, Room};
 use crate::scene;
 use crate::prefs::Section;
 use crate::settings::{self, Number, Settings, Switch};
+use crate::start::{self, StartMenu};
 use crate::status::{self, Battery, Net, Sound, Volume};
 use crate::system::{self, Kind as RadioKind};
 use crate::taskbar::{self, Cover, Peek};
 use crate::ui::{Action, Kit, Look, Page, Slider, Texts};
+use crate::user;
 use crate::wallpaper::{self, Area, Loaded, Strip, Wanted};
 use crate::work::{beside, beside_waiting, Button, Event, From, Post};
 use windows::core::Result;
@@ -77,7 +78,7 @@ pub struct App {
 }
 
 pub enum Kind {
-    /// Opens the Launchpad.
+    /// Opens the Start menu.
     Start,
     /// Between the pinned apps and the others that are open.
     Divider,
@@ -202,7 +203,7 @@ pub struct Handles {
     pub touch: HWND,
     pub panel: HWND,
     pub bar: HWND,
-    pub launch: HWND,
+    pub start: HWND,
     /// The settings. Unlike the others, it is an ordinary window.
     pub app: HWND,
 }
@@ -210,7 +211,7 @@ pub struct Handles {
 impl Handles {
     /// All that can be seen, except for the settings.
     fn visible(&self) -> [isize; 5] {
-        [self.show, self.touch, self.panel, self.bar, self.launch].map(|w| w.0 as isize)
+        [self.show, self.touch, self.panel, self.bar, self.start].map(|w| w.0 as isize)
     }
 }
 
@@ -231,7 +232,7 @@ pub struct Dock {
     status: Status,
     sound: Option<Sound>,
     bar: Bar,
-    launch: Launch,
+    start: StartMenu,
     app: AppWindow,
     /// Windows starts the dock at sign-in.
     startup: bool,
@@ -277,6 +278,8 @@ pub struct Dock {
     /// The panel before, on its way out.
     leaving: Option<Panel>,
     photos: u32,
+    /// The one of them that is for the Start menu.
+    start_photo: u32,
     texts: Texts,
     pub dark: bool,
     pub controls: Controls,
@@ -356,7 +359,7 @@ impl Dock {
             status: Status::default(),
             sound: None,
             bar: Bar::new(handles.bar),
-            launch: Launch::new(handles.launch),
+            start: StartMenu::new(handles.start),
             app: AppWindow::new(handles.app),
             startup: false,
             query: String::new(),
@@ -385,6 +388,7 @@ impl Dock {
             panel: None,
             leaving: None,
             photos: 0,
+            start_photo: 0,
             texts: Texts::default(),
             dark: system::dark_mode(),
             controls: Controls::default(),
@@ -400,7 +404,7 @@ impl Dock {
             settings,
         };
         dock.away = dock.settings.get(Number::Hide) == 2;
-        dock.set_grid();
+        dock.shape_start();
         dock.add(Kind::Start);
         for pin in dock.settings.pins.clone() {
             dock.add(Kind::App(App { id: pin.id.clone(), name: pin.name.clone(), pin: Some(pin), windows: Vec::new() }));
@@ -527,7 +531,8 @@ impl Dock {
         let scaled = metrics.unit != self.metrics.unit || metrics.icon != self.metrics.icon;
         self.metrics = metrics;
         self.broken |= !self.bar.fit(&self.gfx, metrics.unit, metrics.monitor);
-        self.launch.fit(metrics.unit, metrics.monitor, metrics.reserved() as f32);
+        let (m, bar) = (metrics.monitor, self.bar.area());
+        self.start.fit(metrics.unit, m, (bar.y + bar.h, m.y + m.h - metrics.reserved()));
         (self.panel, self.leaving) = (None, None);
         self.texts = Texts::default();
         self.genie = None;
@@ -567,7 +572,7 @@ impl Dock {
         for item in &mut self.items {
             if item.label.is_none() {
                 let name = match &item.kind {
-                    Kind::Start => "Launchpad",
+                    Kind::Start => "Start",
                     Kind::Trash => "Trash",
                     Kind::App(app) if !app.name.is_empty() => &app.name,
                     _ => continue,
@@ -603,7 +608,7 @@ impl Dock {
         });
     }
 
-    /// The parts of the wallpaper behind the dock, the menu bar and the Launchpad.
+    /// The parts of the wallpaper behind the dock, the menu bar and the settings.
     pub fn wanted(&self) -> [Wanted; 3] {
         let desktop = unsafe {
             Area {
@@ -618,17 +623,16 @@ impl Dock {
         [part(self.metrics.strip(), 9.0 * u), part(self.bar.area(), 14.0 * u), part(self.metrics.monitor, 44.0 * u)]
     }
 
-    /// The Launchpad's is blurred so much that a small one is enough.
+    /// The one for the settings is blurred so much that a small one is enough.
     fn shrink_backdrops(strips: Vec<Strip>) -> Vec<Strip> {
         strips.into_iter().enumerate().map(|(i, s)| if i == 2 { s.shrunk(4) } else { s }).collect()
     }
 
     pub fn set_backdrop(&mut self, strips: Vec<Strip>) {
-        if let Ok([dock, bar, launch]) = <[Strip; 3]>::try_from(strips) {
+        if let Ok([dock, bar, all]) = <[Strip; 3]>::try_from(strips) {
             self.put_behind(dock, false);
             self.bar.set_back(&self.gfx, bar);
-            self.launch.set_back(&self.gfx, launch);
-            self.app.touch();
+            self.app.set_back(&self.gfx, all);
             self.dirty = true;
         }
     }
@@ -671,7 +675,7 @@ impl Dock {
         }
         self.drop_photo();
         let area = self.metrics.strip();
-        self.put_behind(scene::capture(area, 9.0 * self.metrics.unit, None), true);
+        self.put_behind(scene::capture(area, 9.0 * self.metrics.unit, &[]), true);
         self.fade = 1.0;
         let light = self.light();
         self.ink.jump(if light > 0.59 { 1.0 } else { 0.0 });
@@ -1041,8 +1045,8 @@ impl Dock {
             },
             Event::Char(From::Panel, letter) => self.write_query(letter),
             Event::Move(From::Bar, ..) | Event::Leave(From::Bar) | Event::Down(From::Bar, _) | Event::Up(From::Bar, _) | Event::Wheel(From::Bar, _) => self.on_bar(event),
-            Event::Move(From::Launch, ..) | Event::Leave(From::Launch) | Event::Down(From::Launch, _) | Event::Up(From::Launch, _) | Event::Wheel(From::Launch, _)
-            | Event::Key(From::Launch, _) | Event::Char(From::Launch, _) | Event::LaunchInactive(_) => self.on_launch(event),
+            Event::Move(From::Start, ..) | Event::Leave(From::Start) | Event::Down(From::Start, _) | Event::Up(From::Start, _) | Event::Wheel(From::Start, _)
+            | Event::Key(From::Start, _) | Event::Char(From::Start, _) | Event::StartInactive(_) => self.on_start(event),
             Event::Move(From::App, ..) | Event::Leave(From::App) | Event::Down(From::App, _) | Event::Up(From::App, _) | Event::Wheel(From::App, _)
             | Event::Key(From::App, _) | Event::Char(From::App, _) | Event::AppActive(_) | Event::AppClose | Event::AppOpen => self.on_app(event),
             Event::Badge(icon) => self.set_badge(&icon),
@@ -1059,10 +1063,16 @@ impl Dock {
             }
             Event::Apps(all) => self.set_apps(all),
             Event::AppIcon(list, i, icon) => {
-                self.launch.set_icon(&self.gfx, list, i, &icon);
+                self.start.set_icon(&self.gfx, list, i, &icon);
                 self.app.touch();
             }
             Event::AppsDone => self.timer(TIMER_TRIM, 2000),
+            Event::Files(files) => self.set_files(files),
+            Event::User(name, picture) => {
+                self.start.user = (name, picture.and_then(|p| self.gfx.picture(p.size, p.size, &p.px, true).ok()));
+                self.start.touch();
+                self.dirty = true;
+            }
             Event::TrashChanged => self.timer(TIMER_TRASH, 400),
             Event::Trash(full) => {
                 if full != self.full {
@@ -1081,8 +1091,8 @@ impl Dock {
             Event::Windows => self.timer(TIMER_SYNC, 30),
             Event::Front(window) => {
                 let ours = self.handles.visible().contains(&window);
-                if !ours && window != 0 && self.launch.is_open() {
-                    self.close_launch(false);
+                if !ours && window != 0 && self.start.is_open() {
+                    self.close_start(false);
                 }
                 if !ours && window != 0 && window != self.front && !taskbar::is_taskbar(apps::hwnd(window)) {
                     self.front = window;
@@ -1138,7 +1148,10 @@ impl Dock {
                 taskbar::dress(self.handles.app, self.dark);
             }
             Event::Photo(id, strip) => {
-                if id == self.photos {
+                if id == self.start_photo {
+                    self.start.show(&self.gfx, strip);
+                    self.dirty = true;
+                } else if id == self.photos {
                     self.show_panel(strip);
                 }
             }
@@ -1242,7 +1255,7 @@ impl Dock {
                 if self.panel_kind() == Some(PanelKind::Previews) && !matches!(self.hover, Some(Spot::Item(_))) {
                     self.close_panel();
                 }
-                if self.hover.is_none() && self.panel.is_none() && self.drag.is_none() && self.hides() && !self.launch.is_open() && !self.app.holds() {
+                if self.hover.is_none() && self.panel.is_none() && self.drag.is_none() && self.hides() && !self.start.is_open() && !self.app.holds() {
                     self.away = true;
                     self.aim();
                 }
@@ -1287,11 +1300,15 @@ impl Dock {
                 } else if held {
                     self.timer(TIMER_WIN, 10);
                 } else {
-                    self.toggle_launch();
+                    self.toggle_start();
                 }
             }
             TIMER_TRASH => self.look_at_trash(),
-            TIMER_APPS => self.list_apps(),
+            TIMER_APPS => {
+                self.list_apps();
+                self.fetch_files();
+                self.fetch_user();
+            }
             TIMER_REFRESH => match self.panel_kind() {
                 Some(PanelKind::Control) => {
                     self.fetch_media();
@@ -1327,7 +1344,7 @@ impl Dock {
             }
             TIMER_WALLPAPER => self.ask_backdrop(),
             // Takes a moment, so it waits until nobody is looking.
-            TIMER_TRIM if self.moving() || self.hover.is_some() || self.panel.is_some() || self.launch.is_open() => self.timer(TIMER_TRIM, 4000),
+            TIMER_TRIM if self.moving() || self.hover.is_some() || self.panel.is_some() || self.start.is_open() => self.timer(TIMER_TRIM, 4000),
             TIMER_TRIM => {
                 self.app.let_go();
                 self.gfx.trim();
@@ -1355,7 +1372,7 @@ impl Dock {
             self.point(None);
         }
         self.bar.set_away(now == Cover::Screen);
-        let busy = self.hover.is_some() || self.panel.is_some() || self.drag.is_some() || self.launch.is_open();
+        let busy = self.hover.is_some() || self.panel.is_some() || self.drag.is_some() || self.start.is_open();
         if !self.hides() {
             self.away = false;
             self.drop_photo();
@@ -1377,12 +1394,12 @@ impl Dock {
 
     /// Sends the dock into place or below the screen.
     fn aim(&mut self) {
-        let to = if (self.peeking || self.away) && !self.launch.is_open() { 0.0 } else { 1.0 };
+        let to = if (self.peeking || self.away) && !self.start.is_open() { 0.0 } else { 1.0 };
         if self.concealed && (to == 1.0 || self.cover != Cover::Screen) {
             self.conceal(false);
         }
         if to == 1.0 && self.shown.to == 0.0 {
-            if self.cover == Cover::None || self.launch.is_open() {
+            if self.cover == Cover::None {
                 self.drop_photo();
             } else {
                 self.take_photo();
@@ -1441,7 +1458,8 @@ impl Dock {
         }
         // An open panel keeps its icon large.
         let held = self.panel.as_ref().is_some_and(|p| p.owner != 0);
-        self.wave_on.to = if on_item || held { 1.0 } else { 0.0 };
+        // Below the Start menu there is no room for large icons.
+        self.wave_on.to = if (on_item || held) && !self.start.is_open() { 1.0 } else { 0.0 };
         if self.hover != was {
             self.hover_changed(was);
         }
@@ -1453,7 +1471,7 @@ impl Dock {
         match self.hover {
             Some(Spot::Item(number)) => {
                 self.stop_timer(TIMER_LEAVE);
-                let shows = self.settings.is(Switch::Previews);
+                let shows = self.settings.is(Switch::Previews) && !self.start.is_open();
                 let open = shows && self.item(number).and_then(|i| i.app()).is_some_and(|a| !a.windows.is_empty());
                 match &self.panel {
                     // Previews follow the cursor along the dock at once.
@@ -1517,13 +1535,13 @@ impl Dock {
             (Button::Left, Some(Spot::Item(number))) => {
                 self.close_panel();
                 match self.item(number).map(|i| &i.kind) {
-                    Some(Kind::Start) => self.toggle_launch(),
+                    Some(Kind::Start) => self.toggle_start(),
                     Some(Kind::App(_)) => {
                         self.click_app(number);
-                        self.close_launch(false);
+                        self.close_start(false);
                     }
                     Some(Kind::Trash) => {
-                        self.close_launch(false);
+                        self.close_start(false);
                         self.act(Action::OpenTrash);
                     }
                     _ => {}
@@ -1594,6 +1612,7 @@ impl Dock {
         if self.post.is_some() {
             self.settings.save();
         }
+        self.pin_start();
     }
 
     fn pin(&mut self, number: u32) {
@@ -1659,9 +1678,9 @@ impl Dock {
         }
     }
 
-    /// The keyboard goes back to where it was before a panel or the Launchpad.
+    /// The keyboard goes back to where it was before a panel or the Start menu.
     fn give_back_keyboard(&self) {
-        let to = if self.launch.is_open() { self.handles.launch.0 as isize } else { self.front };
+        let to = if self.start.is_open() { self.handles.start.0 as isize } else { self.front };
         if apps::exists(to) && !apps::is_minimized(to) {
             unsafe {
                 let _ = SetForegroundWindow(apps::hwnd(to));
@@ -1707,8 +1726,15 @@ impl Dock {
         let (l, t) = (area.x.max(m.x), area.y.max(m.y));
         let (r, b) = ((area.x + area.w).min(m.x + m.w), (area.y + area.h).min(m.y + m.h));
         let area = Area { x: l, y: t, w: (r - l).max(2), h: (b - t).max(2) };
-        let without = self.leaving.is_some().then_some(self.handles.panel.0 as isize);
-        beside(move || post.send(Event::Photo(id, scene::capture(area, blur, without))));
+        // What is just closing will be gone by the time the panel is there.
+        let mut without = Vec::new();
+        if self.leaving.is_some() {
+            without.push(self.handles.panel.0 as isize);
+        }
+        if !self.start.is_open() {
+            without.push(self.handles.start.0 as isize);
+        }
+        beside(move || post.send(Event::Photo(id, scene::capture(area, blur, &without))));
         self.panel = Some(panel);
         self.dirty = true;
     }
@@ -1902,6 +1928,11 @@ impl Dock {
     }
 
     fn act(&mut self, action: Action) {
+        // What was chosen in a menu of the Start menu closes both.
+        if self.start.is_open() && matches!(action, Action::Uri(_) | Action::Lock | Action::Sleep | Action::Ask(_)) {
+            self.close_panel();
+            self.close_start(true);
+        }
         match action {
             Action::Nothing | Action::Slide(_) => return,
             Action::Show(window) => {
@@ -2077,7 +2108,7 @@ impl Dock {
             || self.panel.as_ref().is_some_and(Panel::moving)
             || self.leaving.as_ref().is_some_and(|p| p.moving() || p.gone())
             || self.bar.moving()
-            || self.launch.moving()
+            || self.start.moving()
             || self.app.moving()
             || [&self.wave_at, &self.wave_on, &self.shown, &self.ink].iter().any(|s| s.moving())
             || self.items.iter().any(|i| {
@@ -2149,8 +2180,9 @@ impl Dock {
         if self.bar.moving() {
             ok &= self.bar.frame(&self.gfx, dt);
         }
-        if self.launch.moving() {
-            let (done, new) = self.launch.frame(&self.gfx, dt);
+        if self.start.moving() {
+            let look = self.look();
+            let (done, new) = self.start.frame(&self.gfx, dt, look);
             ok &= done;
             if new {
                 self.raise();
@@ -2158,7 +2190,7 @@ impl Dock {
         }
         if self.app.moving() {
             let facts = self.facts();
-            ok &= self.app.frame(&self.gfx, dt, &facts, self.launch.back());
+            ok &= self.app.frame(&self.gfx, dt, &facts);
         }
         if let Some(surface) = &self.surface {
             self.draw(surface.target(), false);
@@ -2338,9 +2370,9 @@ impl Dock {
         &mut self.bar
     }
 
-    /// The Launchpad, and what is needed to draw it.
-    pub fn launchpad(&mut self) -> (&mut Launch, &Gfx, &mut Texts) {
-        (&mut self.launch, &self.gfx, &mut self.texts)
+    /// The Start menu, and what is needed to draw it.
+    pub fn start_menu(&mut self) -> (&mut StartMenu, &Gfx, &mut Texts) {
+        (&mut self.start, &self.gfx, &mut self.texts)
     }
 
     /// Numbers and names of all items.

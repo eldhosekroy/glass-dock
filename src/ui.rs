@@ -8,7 +8,7 @@ use crate::settings::{Number, Switch};
 use crate::system::{Kind, MediaKey, Power};
 use std::collections::HashMap;
 use windows::core::Result;
-use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP};
 
 /// What a click does.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,10 +45,19 @@ pub enum Action {
     Ask(Power),
     Do(Power),
     Dismiss,
-    // The Launchpad and the search: an app by its number in the list.
+    // The Start menu and the search: an app by its number in the list.
     Launch(usize),
     Keep(usize),
     FindFiles,
+    /// Pins it to the Start menu, or takes it away there.
+    PinStart(usize),
+    /// Moves it to the front of the pinned ones.
+    First(usize),
+    /// To all apps, or back.
+    AllApps(bool),
+    OpenRecent(usize),
+    Account,
+    PowerMenu,
     OpenTrash,
     EmptyTrash,
     // Control Centre.
@@ -191,6 +200,27 @@ impl Page {
     /// what lies behind the page, so that is left to `glass`.
     pub fn draw(&self, f: &Frame, theme: &Theme, hot: Option<usize>, glass: &dyn Fn(Rect, f32)) {
         self.draw_these(&self.pieces, f, theme, hot, glass);
+    }
+
+    /// The spot that an arrow key leads to: the nearest one on that side.
+    pub fn next(&self, from: Option<usize>, key: VIRTUAL_KEY, u: f32) -> Option<usize> {
+        let Some(a) = from.and_then(|i| self.spots.get(i)).map(|s| s.area) else {
+            return (!self.spots.is_empty()).then_some(0);
+        };
+        let beside = |l: f32, r: f32, from: f32, to: f32| (l - to).max(from - r).max(0.0);
+        let far = |b: &Rect| {
+            let (along, gap, off) = match key {
+                VK_LEFT => (a.l - b.r, beside(b.t, b.b, a.t, a.b), 0.0),
+                VK_RIGHT => (b.l - a.r, beside(b.t, b.b, a.t, a.b), 0.0),
+                VK_UP => (a.t - b.b, beside(b.l, b.r, a.l, a.r), (b.cx() - a.cx()).abs()),
+                _ => (b.t - a.b, beside(b.l, b.r, a.l, a.r), (b.cx() - a.cx()).abs()),
+            };
+            // Left and right stay in the same row.
+            let fits = along > -2.0 * u && (gap == 0.0 || matches!(key, VK_UP | VK_DOWN));
+            fits.then_some(along.max(0.0) + 2.0 * gap + 0.1 * off)
+        };
+        let all = self.spots.iter().enumerate().filter(|(i, _)| Some(*i) != from);
+        all.filter_map(|(i, s)| Some((i, far(&s.area)?))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|b| b.0)
     }
 
     fn draw_these(&self, pieces: &[Piece], f: &Frame, theme: &Theme, hot: Option<usize>, glass: &dyn Fn(Rect, f32)) {

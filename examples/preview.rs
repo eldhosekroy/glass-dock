@@ -3,8 +3,8 @@
 //!     cargo run --release --example preview -- out.png scene[,scene...] [wallpaper.jpg]
 //!
 //! Scenes: rest, wave, menu, dock, control, wifi, sound, notes, search, ask,
-//! launch, find, and logo, app, file, edit, view, window for the menu bar. The
-//! settings window is app-look, app-dock, app-apps, app-bar, app-launch and
+//! start, all, find, and logo, app, file, edit, view, window for the menu bar. The
+//! settings window is app-look, app-dock, app-apps, app-bar, app-start and
 //! app-general; "app-bar:200" is scrolled down.
 //! "file&notes" shows two panels at once, and with a "+" at the end a scene is
 //! drawn in light mode. Everything on the panels is made up.
@@ -18,8 +18,10 @@ use glass_dock::notes::Note;
 use glass_dock::panel::PanelKind;
 use glass_dock::prefs::Section;
 use glass_dock::settings::{Number, Settings};
+use glass_dock::start;
 use glass_dock::system::{Media, Network, Networks, Power, Radios};
-use glass_dock::ui::Action;
+use glass_dock::ui::{Action, Look};
+use glass_dock::user::Recent;
 use glass_dock::wallpaper::{self, Area, Loaded, Wanted};
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
@@ -71,7 +73,7 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
     settings.reset();
     settings.set(Number::Icon, 30);
     let none = HWND::default;
-    let mut dock = Dock::new(Handles { hub: none(), show: none(), touch: none(), panel: none(), bar: none(), launch: none(), app: none() }, None, settings.clone())?;
+    let mut dock = Dock::new(Handles { hub: none(), show: none(), touch: none(), panel: none(), bar: none(), start: none(), app: none() }, None, settings.clone())?;
     let metrics = Metrics::new(1.25, MONITOR, 1200, &settings);
     dock.dark = !light;
     dock.fit(metrics);
@@ -123,14 +125,26 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
         id: i as u32, app: app.into(), title: title.into(), body: body.into(), age, ..Default::default()
     }).collect());
 
-    // The Launchpad and the search show the real apps, without looking them up in
+    let (pins, look) = (settings.pins.clone(), Look { dark: !light, accent: 0 });
+    let own = |file: &str| std::fs::canonicalize(file).unwrap().to_string_lossy().replace(r"\\?\", "");
+    let (text, paint) = (icons::load(&format!(r"{windir}\System32\license.rtf")).ok(), icons::load(&own("Preview.png")).ok());
+    let files: Vec<(&str, i64, Option<Icon>)> = vec![
+        ("Holiday plan.rtf", 320, text.clone()),
+        ("Garden.png", 4000, paint.clone()),
+        ("Budget 2027.rtf", 9000, text.clone()),
+        ("A letter to the neighbours about the summer party.rtf", 90_000, text.clone()),
+        ("Sunset.png", 100_000, paint),
+        ("Recipes.rtf", 300_000, text),
+    ];
+    // The Start menu and the search show the real apps, without looking them up in
     // the user's own folders.
-    if ["launch", "find", "search", "app-apps"].iter().any(|s| scene.contains(s)) {
-        let (launch, gfx, _) = dock.launchpad();
-        launch.set_apps(apps::installed());
-        for (i, places) in launch.missing().into_iter().take(80) {
+    if ["start", "all", "find", "search", "app-apps"].iter().any(|s| scene.contains(s)) {
+        let (start, gfx, _) = dock.start_menu();
+        start.set_apps(apps::installed());
+        start.set_pins(None, &pins);
+        for (i, places) in start.missing().into_iter().take(80) {
             if let Some(icon) = places.iter().find_map(|p| icons::load(p).ok()) {
-                launch.set_icon(gfx, 1, i, &icons::shrink(icons::tile(&icon), 96));
+                start.set_icon(gfx, 1, i, &icons::shrink(icons::tile(&icon), 96));
             }
         }
     }
@@ -145,11 +159,11 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
                 "dock" => Section::Dock,
                 "apps" => Section::Apps,
                 "bar" => Section::Bar,
-                "launch" => Section::Launch,
+                "start" => Section::Start,
                 "general" => Section::General,
                 _ => Section::Look,
             };
-            let logo = upload(&dock, icons::load(&std::fs::canonicalize("logo/GlassDock.ico").unwrap().to_string_lossy().replace(r"\\?\", "")).ok());
+            let logo = upload(&dock, icons::load(&own("logo/GlassDock.ico")).ok());
             app = Some(dock.pretend_app(section, "", down.parse().unwrap_or(0.0), logo));
             continue;
         }
@@ -160,9 +174,15 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
                 run(&mut dock, 0.6);
                 continue;
             }
-            "launch" | "find" => {
+            "start" | "all" | "find" => {
                 open = true;
-                dock.launchpad().0.pretend(if part == "find" { "no" } else { "" });
+                let (start, gfx, _) = dock.start_menu();
+                start.user = ("Alex Example".into(), None);
+                start.files = files.iter().map(|(name, age, icon)| start::File {
+                    recent: Recent { name: (*name).into(), path: String::new(), age: *age },
+                    icon: icon.as_ref().and_then(|i| gfx.picture(i.size, i.size, &i.px, true).ok()),
+                }).collect();
+                start.pretend(gfx, screen.clone(), look, if part == "find" { "no" } else { "" }, part == "all", (part == "start").then_some(2));
                 continue;
             }
             "search" => {
@@ -197,10 +217,11 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
     dock.draw_bar(&target);
     lay(&mut image, &read(dock.gfx())?, on.w, (on.x, on.y));
     if open {
-        let (target, read) = dock.gfx().hidden(MONITOR.w as u32, MONITOR.h as u32)?;
-        let (launch, gfx, texts) = dock.launchpad();
-        launch.draw(gfx, &mut gfx.frame(&target, 1.25), texts);
-        lay(&mut image, &read(gfx)?, MONITOR.w, (0, 0));
+        let on = dock.start_menu().0.area();
+        let (target, read) = dock.gfx().hidden(on.w as u32, on.h as u32)?;
+        let (start, gfx, texts) = dock.start_menu();
+        start.draw(gfx, &mut gfx.frame(&target, 1.25), texts);
+        lay(&mut image, &read(gfx)?, on.w, (on.x, on.y));
     }
     let on = metrics.surface();
     let (target, read) = dock.gfx().hidden(on.w as u32, on.h as u32)?;

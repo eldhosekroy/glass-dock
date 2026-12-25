@@ -51,7 +51,7 @@ pub fn blank(gfx: &Gfx) -> Result<Picture> {
     gfx.paint(S as u32, S as u32, true, |d| unsafe { tile(d, [[0.62, 0.65, 0.70, 1.0], [0.42, 0.45, 0.50, 1.0]]) })
 }
 
-/// Four panes of light on a blue tile, for the Launchpad.
+/// Four panes of light on a blue tile, for the Start menu.
 pub fn start(gfx: &Gfx) -> Result<Picture> {
     gfx.paint(S as u32, S as u32, true, |d| unsafe {
         tile(d, [[0.23, 0.60, 1.0, 1.0], [0.06, 0.33, 0.93, 1.0]])?;

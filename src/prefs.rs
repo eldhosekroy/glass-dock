@@ -15,12 +15,12 @@ pub enum Section {
     Dock,
     Apps,
     Bar,
-    Launch,
+    Start,
     General,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [Section::Look, Section::Dock, Section::Apps, Section::Bar, Section::Launch, Section::General];
+    pub const ALL: [Section; 6] = [Section::Look, Section::Dock, Section::Apps, Section::Bar, Section::Start, Section::General];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -28,7 +28,7 @@ impl Section {
             Section::Dock => "Dock",
             Section::Apps => "Apps in the Dock",
             Section::Bar => "Menu Bar",
-            Section::Launch => "Launchpad",
+            Section::Start => "Start Menu",
             Section::General => "General",
         }
     }
@@ -40,7 +40,7 @@ impl Section {
             Section::Dock => ("\u{E90E}", [0.16, 0.48, 0.98, 1.0]),
             Section::Apps => ("\u{E71D}", [0.62, 0.35, 0.92, 1.0]),
             Section::Bar => ("\u{E700}", [0.20, 0.66, 0.90, 1.0]),
-            Section::Launch => ("\u{F0E2}", [0.96, 0.55, 0.16, 1.0]),
+            Section::Start => ("\u{E80A}", [0.96, 0.55, 0.16, 1.0]),
             Section::General => ("\u{E713}", [0.50, 0.51, 0.55, 1.0]),
         }
     }
@@ -63,7 +63,7 @@ pub struct Facts {
     pub battery: bool,
     /// The pinned apps, by their numbers on the dock.
     pub pins: Vec<Shown>,
-    /// The others that match the search, by their numbers in the Launchpad.
+    /// The others that match the search, by their numbers in the Start menu.
     pub others: Vec<Shown>,
 }
 
@@ -216,7 +216,7 @@ pub fn main(k: Kit, m: &mut Motions, state: &State, facts: &Facts, (l, r): (f32,
         Section::Dock => p.dock()?,
         Section::Apps => p.apps(state)?,
         Section::Bar => p.bar()?,
-        Section::Launch => p.launch()?,
+        Section::Start => p.start()?,
         Section::General => p.general(state)?,
     }
     let (w, h) = (r, p.y + 6.0 * p.k.u);
@@ -276,20 +276,21 @@ impl Maker<'_, '_> {
         self.card(&lines)
     }
 
-    fn launch(&mut self) -> Result<()> {
+    fn start(&mut self) -> Result<()> {
         let key = self.flip("Open with the Windows key", "Ctrl + Esc still opens the Windows Start menu.", Switch::WinKey);
         self.card(&[key])?;
         self.card(&[
-            line("Apps side by side", "", Control::Choice(Number::Columns, &["5", "6", "7", "8", "9"])),
-            line("Rows on a page", "", Control::Choice(Number::Rows, &["3", "4", "5", "6"])),
-        ])
+            line("Pinned apps side by side", "", Control::Choice(Number::Columns, &["5", "6", "7", "8"])),
+            self.flip("Show recent files", "The files you opened last, below the pinned apps.", Switch::Recent),
+        ])?;
+        self.card(&[line("Pin an app, or take it away", "Do this in the Start menu itself.", Control::Text("Right-click the app"))])
     }
 
     fn general(&mut self, state: &State) -> Result<()> {
         let lines = [
             line("Start with Windows", "", Control::Switch(self.facts.startup, Action::Startup)),
             self.flip("Replace the Windows taskbar", "It comes back when you switch this off or quit.", Switch::Replace),
-            self.flip("Show in the Start menu", "And with that also in the Launchpad.", Switch::Listed),
+            self.flip("List Glass Dock with your apps", "So you find these settings in the Start menu.", Switch::Listed),
         ];
         self.card(&lines)?;
         self.card(&[line("Get the Windows taskbar back", "Works at any time, and quits Glass Dock.", Control::Text("Ctrl + Alt + D"))])?;

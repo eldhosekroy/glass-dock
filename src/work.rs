@@ -6,6 +6,7 @@ use crate::icons::Icon;
 use crate::notes::Note;
 use crate::status::{Net, Volume};
 use crate::system::{Media, Networks, Radios};
+use crate::user::Recent;
 use crate::wallpaper::{Loaded, Strip};
 use std::sync::mpsc::Sender;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -21,7 +22,7 @@ pub enum From {
     Dock,
     Panel,
     Bar,
-    Launch,
+    Start,
     App,
 }
 
@@ -45,8 +46,8 @@ pub enum Event {
     Char(From, char),
     /// The menu lost the keyboard: the user clicked somewhere else.
     PanelInactive,
-    /// The Launchpad lost the keyboard to this window.
-    LaunchInactive(isize),
+    /// The Start menu lost the keyboard to this window.
+    StartInactive(isize),
     /// The settings window got the keyboard, or lost it.
     AppActive(bool),
     AppClose,
@@ -90,9 +91,13 @@ pub enum Event {
     SoundDevice,
     /// All apps there are.
     Apps(Vec<Pin>),
-    /// An icon for the Launchpad: which list of apps, and which app in it.
+    /// An icon for the Start menu: which list of apps, and which app in it.
     AppIcon(u32, usize, Icon),
     AppsDone,
+    /// The files opened lately, with their icons.
+    Files(Vec<(Recent, Option<Icon>)>),
+    /// The user's name and picture.
+    User(String, Option<Icon>),
     /// The icon of this program.
     Badge(Icon),
     /// Something in the Trash changed.

@@ -14,7 +14,7 @@ impl Dock {
             return;
         }
         self.close_panel();
-        self.close_launch(false);
+        self.close_start(false);
         self.fit_app();
         self.startup = settings::starts_with_windows();
         self.app.show(section);
@@ -58,8 +58,8 @@ impl Dock {
         if self.app.state.section == Section::Apps {
             let kept: Vec<(&Item, &App)> = self.items.iter().filter(|i| i.pinned()).filter_map(|i| Some((i, i.app()?))).collect();
             pins = kept.iter().map(|(i, a)| (i.number, a.name.clone(), i.icon.clone())).collect();
-            others = self.launch.find(&self.app.state.query).into_iter().filter_map(|i| {
-                let entry = &self.launch.entries[i];
+            others = self.start.find(&self.app.state.query).into_iter().filter_map(|i| {
+                let entry = &self.start.entries[i];
                 let new = !kept.iter().any(|(_, a)| entry.pin.id.owns(&a.id));
                 new.then(|| (i as u32, entry.pin.name.clone(), entry.icon.clone()))
             }).collect();
@@ -174,7 +174,7 @@ impl Dock {
                 self.aim();
                 self.show_dock();
             }
-            Number::Columns | Number::Rows => self.set_grid(),
+            Number::Columns => self.shape_start(),
             Number::Accent => {}
         }
         self.app.touch();
@@ -191,8 +191,8 @@ impl Dock {
         self.app.touch();
     }
 
-    pub(super) fn set_grid(&mut self) {
-        self.launch.set_grid(self.settings.get(Number::Columns) as usize, self.settings.get(Number::Rows) as usize);
+    pub(super) fn shape_start(&mut self) {
+        self.start.set_shape(self.settings.get(Number::Columns) as usize, self.settings.is(Switch::Recent));
     }
 
     pub(super) fn flip(&mut self, what: Switch) {
@@ -210,6 +210,10 @@ impl Dock {
             }
             Switch::WinKey => taskbar::take_windows_key(self.handles.hub, self.settings.is(Switch::WinKey)),
             Switch::Listed => self.list_itself(),
+            Switch::Recent => {
+                self.shape_start();
+                self.fetch_files();
+            }
             Switch::Genie | Switch::Hop | Switch::Previews => {}
             _ => self.update_bar(),
         }
@@ -220,7 +224,7 @@ impl Dock {
     pub(super) fn list_itself(&self) {
         let on = self.settings.is(Switch::Listed);
         beside(move || apps::list_itself(on));
-        // The Launchpad looks again a little later.
+        // The Start menu looks again a little later.
         self.timer(TIMER_APPS, 3000);
     }
 
@@ -230,7 +234,7 @@ impl Dock {
         for (number, window) in all {
             self.fetch(number, window);
         }
-        self.launch.forget_icons();
+        self.start.forget_icons();
         self.load_app_icons();
         self.show_dock();
     }
@@ -247,7 +251,8 @@ impl Dock {
         }
         self.show_trash();
         self.make_pictures();
-        self.set_grid();
+        self.shape_start();
+        self.fetch_files();
         self.arrange();
         self.update_bar();
         self.show_dock();
@@ -299,6 +304,6 @@ impl Dock {
 
     pub fn draw_app(&self, target: &Target) {
         let mut frame = self.gfx.frame(target, self.metrics.unit);
-        self.app.draw(&self.gfx, &mut frame, &mut Texts::default(), &self.facts(), self.launch.back());
+        self.app.draw(&self.gfx, &mut frame, &mut Texts::default(), &self.facts());
     }
 }

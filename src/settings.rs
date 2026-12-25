@@ -31,16 +31,18 @@ pub enum Switch {
     Tray,
     Weekday,
     Date,
-    /// The Windows key opens the Launchpad instead of the Start menu.
+    /// The Windows key opens this Start menu instead of Windows' own.
     WinKey,
     /// Hides the Windows taskbar while the dock runs.
     Replace,
-    /// The app is in the Start menu.
+    /// The app is in the list of all apps.
     Listed,
+    /// The Start menu shows the files opened lately.
+    Recent,
 }
 
 /// The name in the registry, and what holds at first.
-const SWITCHES: [(&str, bool); 18] = [
+const SWITCHES: [(&str, bool); 19] = [
     ("Tiles", true),
     ("Genie", true),
     ("Hop", true),
@@ -59,6 +61,7 @@ const SWITCHES: [(&str, bool); 18] = [
     ("WindowsKey", !crate::TRIAL),
     ("ReplaceTaskbar", !crate::TRIAL),
     ("StartMenu", !crate::TRIAL),
+    ("StartRecent", true),
 ];
 
 /// What has a value. In the same order as `NUMBERS`.
@@ -76,23 +79,21 @@ pub enum Number {
     Bar,
     /// When the dock hides: 0 = never, 1 = while a window is in its place, 2 = always.
     Hide,
-    /// Apps on a page of the Launchpad.
+    /// Pinned apps side by side in the Start menu.
     Columns,
-    Rows,
     /// One of `ui::ACCENTS`.
     Accent,
 }
 
 /// The name in the registry, what holds at first, the least and the most.
-const NUMBERS: [(&str, u32, u32, u32); 9] = [
+const NUMBERS: [(&str, u32, u32, u32); 8] = [
     ("IconSize", 37, 24, 64),
     ("MagnifyBy", 80, 0, 120),
     ("Gap", 7, 2, 16),
     ("Glass", 50, 0, 100),
     ("BarBack", 0, 0, 100),
     ("Hide", 1, 0, 2),
-    ("Columns", 7, 5, 9),
-    ("Rows", 5, 3, 6),
+    ("StartColumns", 6, 5, 8),
     ("Accent", 0, 0, 7),
 ];
 
@@ -109,11 +110,13 @@ pub struct Settings {
     switches: [bool; SWITCHES.len()],
     numbers: [u32; NUMBERS.len()],
     pub pins: Vec<Pin>,
+    /// What is pinned to the Start menu, once the user has changed it.
+    pub start: Option<Vec<Pin>>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { switches: SWITCHES.map(|s| s.1), numbers: NUMBERS.map(|n| n.1), pins: Vec::new() }
+        Settings { switches: SWITCHES.map(|s| s.1), numbers: NUMBERS.map(|n| n.1), pins: Vec::new(), start: None }
     }
 }
 
@@ -134,6 +137,7 @@ impl Settings {
             *value = read_number(KEY, name).unwrap_or(*value).clamp(least, most);
         }
         now.pins = read_text(KEY, "Pins").map_or_else(apps::taskbar_pins, |t| apps::read_pins(&t));
+        now.start = read_text(KEY, "StartPins").map(|t| apps::read_pins(&t));
         now
     }
 
@@ -145,6 +149,9 @@ impl Settings {
             write_number(KEY, name, *value);
         }
         write_text(KEY, "Pins", &apps::save_pins(&self.pins));
+        if let Some(pins) = &self.start {
+            write_text(KEY, "StartPins", &apps::save_pins(pins));
+        }
     }
 
     pub fn is(&self, what: Switch) -> bool {
@@ -166,12 +173,12 @@ impl Settings {
 
     /// The same without the pinned apps, which are many words.
     pub fn values(&self) -> Settings {
-        Settings { switches: self.switches, numbers: self.numbers, pins: Vec::new() }
+        Settings { switches: self.switches, numbers: self.numbers, pins: Vec::new(), start: None }
     }
 
     /// Everything as it was at first, except for the pinned apps.
     pub fn reset(&mut self) {
-        *self = Settings { pins: std::mem::take(&mut self.pins), ..Default::default() };
+        *self = Settings { pins: std::mem::take(&mut self.pins), start: self.start.take(), ..Default::default() };
     }
 }
 
@@ -223,6 +230,7 @@ mod tests {
     #[test]
     fn names_and_values_belong_together() {
         assert_eq!(SWITCHES[Switch::Listed as usize].0, "StartMenu");
+        assert_eq!(SWITCHES[Switch::Recent as usize].0, "StartRecent");
         assert_eq!(SWITCHES[Switch::Control as usize].0, "BarControl");
         assert_eq!(NUMBERS[Number::Accent as usize].0, "Accent");
         assert_eq!(NUMBERS[Number::Hide as usize].0, "Hide");

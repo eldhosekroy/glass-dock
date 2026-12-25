@@ -3,7 +3,7 @@
 //! Seven windows: a hidden one that listens for Windows' messages, one that shows
 //! the dock and lets every click through, an invisible one that takes clicks
 //! exactly where the dock is, one for menus and previews, the menu bar, the
-//! Launchpad, and the settings. All of them only note down what happened; the loop at the end
+//! Start menu, and the settings. All of them only note down what happened; the loop at the end
 //! passes it on to the dock and draws. When nothing moves, it sleeps.
 
 #![windows_subsystem = "windows"]
@@ -37,7 +37,7 @@ thread_local! {
     static SHELL: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
     /// How the window in front lay on the screen last time.
     static POSTURE: Cell<(isize, (bool, bool, bool))> = const { Cell::new((0, (false, false, false))) };
-    /// The cursor is on the dock, the panel, the menu bar, the Launchpad, the settings.
+    /// The cursor is on the dock, the panel, the menu bar, the Start menu, the settings.
     static INSIDE: Cell<[bool; 5]> = const { Cell::new([false; 5]) };
 }
 
@@ -223,7 +223,7 @@ unsafe fn create_windows() -> Result<Handles> {
     class(w!("GlassDockTouch"), Some(touch_proc));
     class(w!("GlassDockPanel"), Some(panel_proc));
     class(w!("GlassDockBar"), Some(bar_proc));
-    class(w!("GlassDockLaunch"), Some(launch_proc));
+    class(w!("GlassDockStart"), Some(start_proc));
     // The settings also show up beside other apps, so they need an icon.
     let icon = LoadIconW(instance, PCWSTR(1 as _)).unwrap_or_default();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(app_proc), hInstance: instance, lpszClassName: w!("GlassDockApp"), hCursor: arrow, hIcon: icon, ..Default::default() });
@@ -238,7 +238,7 @@ unsafe fn create_windows() -> Result<Handles> {
         touch: create(w!("GlassDockTouch"), w!("Glass Dock"), quiet)?,
         panel: create(w!("GlassDockPanel"), w!("Glass Dock"), quiet)?,
         bar: create(w!("GlassDockBar"), w!("Glass Dock"), quiet)?,
-        launch: create(w!("GlassDockLaunch"), w!("Glass Dock"), quiet)?,
+        start: create(w!("GlassDockStart"), w!("Glass Dock"), quiet)?,
         app: CreateWindowExW(
             WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP, w!("GlassDockApp"), w!("Glass Dock"),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, 1, 1, None, None, instance, None,
@@ -378,15 +378,15 @@ unsafe extern "system" fn bar_proc(window: HWND, message: u32, w: WPARAM, l: LPA
     }
 }
 
-unsafe extern "system" fn launch_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+unsafe extern "system" fn start_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
-        WM_KEYDOWN => push(Event::Key(From::Launch, w.0 as u16)),
-        WM_CHAR => write(From::Launch, w),
+        WM_KEYDOWN => push(Event::Key(From::Start, w.0 as u16)),
+        WM_CHAR => write(From::Start, w),
         // Sideways on a touchpad.
-        WM_MOUSEHWHEEL => push(Event::Wheel(From::Launch, -((w.0 >> 16) as i16 as f32) / WHEEL_DELTA as f32)),
-        WM_ACTIVATE if w.0 as u32 & 0xffff == WA_INACTIVE => push(Event::LaunchInactive(l.0)),
+        WM_MOUSEHWHEEL => push(Event::Wheel(From::Start, -((w.0 >> 16) as i16 as f32) / WHEEL_DELTA as f32)),
+        WM_ACTIVATE if w.0 as u32 & 0xffff == WA_INACTIVE => push(Event::StartInactive(l.0)),
         _ => {
-            return match mouse(From::Launch, window, message, w, l) {
+            return match mouse(From::Start, window, message, w, l) {
                 Some(result) => result,
                 None => DefWindowProcW(window, message, w, l),
             }

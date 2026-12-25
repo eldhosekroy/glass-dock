@@ -305,7 +305,7 @@ pub fn media_key(key: MediaKey) {
 }
 
 /// The middle of a picture file as a square.
-fn decode(data: &[u8], side: u32) -> Result<Icon> {
+pub fn decode(data: &[u8], side: u32) -> Result<Icon> {
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)?;
         let stream = factory.CreateStream()?;

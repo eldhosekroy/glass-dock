@@ -1,6 +1,6 @@
 //! The settings window: an ordinary window that can be moved, minimised and found
 //! on the dock, drawn like one of a Mac. The wallpaper shines through it, as the
-//! blurred picture that the Launchpad uses as well.
+//! blurred picture of its own.
 
 use crate::gfx::*;
 use crate::motion::*;
@@ -8,7 +8,7 @@ use crate::prefs::{self, Facts, Motions, Section, State, HEAD, INSET, SIDE};
 use crate::settings::Number;
 use crate::taskbar;
 use crate::ui::*;
-use crate::wallpaper::Area;
+use crate::wallpaper::{Area, Strip};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -36,6 +36,8 @@ pub struct AppWindow {
     open: bool,
     pub state: State,
     pub icon: Option<Picture>,
+    /// The whole wallpaper, blurred.
+    back: Option<Picture>,
     texts: Texts,
     motions: Motions,
     side: Page,
@@ -67,6 +69,7 @@ impl AppWindow {
             open: false,
             state: State::default(),
             icon: None,
+            back: None,
             texts: Texts::default(),
             motions: Motions::default(),
             side: Page::default(),
@@ -147,6 +150,11 @@ impl AppWindow {
         unsafe {
             let _ = ShowWindow(self.window, SW_HIDE);
         }
+    }
+
+    pub fn set_back(&mut self, gfx: &Gfx, strip: Strip) {
+        self.back = gfx.picture(strip.soft_size.0, strip.soft_size.1, &strip.soft, false).ok();
+        self.touch();
     }
 
     /// Gives back its memory, if it is not open. Not at once when it closes, as
@@ -374,7 +382,7 @@ impl AppWindow {
 
     /// Moves it a step further and draws it. Returns `false` if the graphics
     /// device is gone.
-    pub fn frame(&mut self, gfx: &Gfx, dt: f32, facts: &Facts, back: Option<&Picture>) -> bool {
+    pub fn frame(&mut self, gfx: &Gfx, dt: f32, facts: &Facts) -> bool {
         self.step(gfx, dt, facts);
         let a = self.area;
         if self.surface.is_none() {
@@ -382,7 +390,7 @@ impl AppWindow {
         }
         let mut texts = std::mem::take(&mut self.texts);
         let Some(surface) = &self.surface else { return false };
-        self.draw(gfx, &mut gfx.frame(surface.target(), self.unit), &mut texts, facts, back);
+        self.draw(gfx, &mut gfx.frame(surface.target(), self.unit), &mut texts, facts);
         let ok = surface.present_after(0);
         self.texts = texts;
         if std::mem::take(&mut self.fresh) {
@@ -395,7 +403,8 @@ impl AppWindow {
         ok
     }
 
-    pub fn draw(&self, gfx: &Gfx, f: &mut Frame, texts: &mut Texts, facts: &Facts, back: Option<&Picture>) {
+    pub fn draw(&self, gfx: &Gfx, f: &mut Frame, texts: &mut Texts, facts: &Facts) {
+        let back = self.back.as_ref();
         let u = self.unit;
         let (a, m, dark) = (self.area, self.monitor, facts.dark);
         let theme = Theme::new(Look { dark, accent: facts.settings.get(Number::Accent) as usize });

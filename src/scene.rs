@@ -11,15 +11,15 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 
-/// Photographs `area`. The window `without`, one of our own, is not on the
+/// Photographs `area`. The windows `without`, some of our own, are not on the
 /// picture. Takes about a hundredth of a second.
-pub fn capture(area: Area, blur: f32, without: Option<isize>) -> Strip {
+pub fn capture(area: Area, blur: f32, without: &[isize]) -> Strip {
     let hide = |on: bool| unsafe {
-        if let Some(window) = without {
-            let _ = SetWindowDisplayAffinity(hwnd(window), if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
-            if on {
-                let _ = DwmFlush(); // it is gone from the next image on
-            }
+        for window in without {
+            let _ = SetWindowDisplayAffinity(hwnd(*window), if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+        }
+        if on && !without.is_empty() {
+            let _ = DwmFlush(); // they are gone from the next image on
         }
     };
     hide(true);

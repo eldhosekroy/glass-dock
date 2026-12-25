@@ -1,9 +1,9 @@
-//! The part of the dock that looks after the menu bar, the Launchpad, the search
+//! The part of the dock that looks after the menu bar, the Start menu, the search
 //! and the Trash.
 
 use super::*;
 use crate::bar::MENUS;
-use crate::launch::{self, Wish};
+use crate::start::Wish;
 
 /// How many apps the search shows.
 const RESULTS: usize = 7;
@@ -94,7 +94,7 @@ impl Dock {
     }
 
     fn open_part(&mut self, part: Part) {
-        self.close_launch(false);
+        self.close_start(false);
         let kind = match part {
             Part::Tray => {
                 self.close_panel();
@@ -204,9 +204,9 @@ impl Dock {
     }
 
     pub(super) fn results(&self) -> Vec<(usize, String, Option<Picture>)> {
-        let all = self.launch.find(&self.query);
+        let all = self.start.find(&self.query);
         all.into_iter().take(RESULTS).map(|i| {
-            let entry = &self.launch.entries[i];
+            let entry = &self.start.entries[i];
             (i, entry.pin.name.clone(), entry.icon.clone())
         }).collect()
     }
@@ -240,11 +240,11 @@ impl Dock {
     }
 
     // -----------------------------------------------------------------------
-    // The Launchpad.
+    // The Start menu.
 
-    pub(super) fn toggle_launch(&mut self) {
-        if self.launch.is_open() {
-            self.close_launch(true);
+    pub(super) fn toggle_start(&mut self) {
+        if self.start.is_open() {
+            self.close_start(true);
             return;
         }
         if self.peeking {
@@ -252,17 +252,28 @@ impl Dock {
         }
         self.close_panel();
         self.list_apps(); // something may have been installed
-        self.launch.open();
+        self.fetch_files();
+        if self.start.user.0.is_empty() {
+            self.fetch_user();
+        }
+        if let (Some(area), Some(post)) = (self.start.open(), self.post.clone()) {
+            self.photos += 1;
+            self.start_photo = self.photos;
+            let (id, blur) = (self.photos, 13.0 * self.metrics.unit);
+            // The dock may reach into the picture with large icons and names.
+            let without = [self.handles.panel, self.handles.show].map(|w| w.0 as isize);
+            beside(move || post.send(Event::Photo(id, scene::capture(area, blur, &without))));
+        }
         self.wave_on.to = 0.0;
         self.aim();
     }
 
     /// `back` = the keyboard goes back to the app from before.
-    pub(super) fn close_launch(&mut self, back: bool) {
-        if !self.launch.is_open() {
+    pub(super) fn close_start(&mut self, back: bool) {
+        if !self.start.is_open() {
             return;
         }
-        self.launch.close();
+        self.start.close();
         if back {
             self.give_back_keyboard();
         }
@@ -273,7 +284,7 @@ impl Dock {
         self.dirty = true;
     }
 
-    /// Puts the dock above the Launchpad.
+    /// Puts the dock above the shadow of the Start menu.
     pub(super) fn raise(&self) {
         for window in [self.handles.touch, self.handles.show] {
             unsafe {
@@ -282,74 +293,87 @@ impl Dock {
         }
     }
 
-    pub(super) fn on_launch(&mut self, event: Event) {
+    pub(super) fn on_start(&mut self, event: Event) {
         let wish = match event {
             Event::Move(_, x, y) => {
-                self.launch.point(x, y);
+                self.start.point(Some((x, y)));
+                None
+            }
+            Event::Leave(_) => {
+                // A menu at the cursor does not take the light from its app.
+                if self.panel.is_none() {
+                    self.start.point(None);
+                }
                 None
             }
             Event::Down(..) => {
-                self.launch.down();
+                // The first click beside an open menu only closes the menu.
+                self.start.quiet = self.panel.is_some() || self.leaving.as_ref().is_some_and(Panel::is_menu);
+                self.close_panel();
+                self.start.down();
                 None
             }
-            Event::Up(_, button) => self.launch.up(button),
+            Event::Up(_, button) => self.start.up(button),
             Event::Wheel(_, turns) => {
-                self.launch.wheel(turns);
+                self.start.wheel(turns);
                 None
             }
-            Event::Key(_, key) => self.launch.key(VIRTUAL_KEY(key)),
+            Event::Key(_, key) => self.start.key(VIRTUAL_KEY(key)),
             Event::Char(_, letter) => {
-                self.launch.write(letter);
+                self.start.write(letter);
                 None
             }
             // Its own menu may have the keyboard for a while.
-            Event::LaunchInactive(to) if to != 0 && !self.handles.visible().contains(&to) => {
-                self.close_launch(false);
+            Event::StartInactive(to) if to != 0 && !self.handles.visible().contains(&to) => {
+                self.close_start(false);
                 None
             }
             _ => None,
         };
         match wish {
-            Some(Wish::Open(i)) => self.open_entry(i),
-            Some(Wish::Menu(i)) => self.open_entry_menu(i),
-            Some(Wish::Files) => {
-                let query = self.launch.query.clone();
-                self.close_launch(false);
+            Some(Wish::Do(Action::FindFiles)) => {
+                let query = self.start.query.clone();
+                self.close_start(false);
                 self.find_files(&query);
             }
-            Some(Wish::Close) => self.close_launch(true),
+            Some(Wish::Do(action)) => self.act(action),
+            Some(Wish::Menu(i)) => self.open_entry_menu(i),
+            Some(Wish::Close) => self.close_start(true),
             None => {}
         }
         self.dirty = true;
     }
 
-    /// The item on the dock for an app of the Launchpad.
+    /// The item on the dock for an app of the Start menu.
     fn item_of(&self, entry: usize) -> Option<u32> {
-        let pin = &self.launch.entries.get(entry)?.pin;
+        let pin = &self.start.entries.get(entry)?.pin;
         self.items.iter().find(|i| i.app().is_some_and(|a| pin.id.owns(&a.id))).map(|i| i.number)
     }
 
     fn open_entry(&mut self, entry: usize) {
-        let Some(pin) = self.launch.entries.get(entry).map(|e| e.pin.clone()) else { return };
+        let Some(pin) = self.start.entries.get(entry).map(|e| e.pin.clone()) else { return };
         let item = self.item_of(entry);
         let window = item.and_then(|n| self.item(n)?.app()?.windows.first().copied());
-        self.close_launch(false);
+        self.close_start(false);
         match (window, item) {
             (Some(window), _) => apps::show(window),
             (_, Some(number)) => self.launch(number), // it hops on the dock
-            _ => launch::start(&pin),
+            _ => start::open(&pin),
         }
     }
 
     fn open_entry_menu(&mut self, entry: usize) {
         let kept = self.item_of(entry).and_then(|n| Some((n, self.items.iter().find(|i| i.number == n)?.pinned())));
-        let rows = [
-            Row::Item("Open".into(), Action::Launch(entry)),
-            match kept {
-                Some((number, true)) => Row::Item("Remove from Dock".into(), Action::Unpin(number)),
-                _ => Row::Item("Keep in Dock".into(), Action::Keep(entry)),
-            },
-        ];
+        let place = self.start.pinned.iter().position(|i| *i == entry);
+        let mut rows = vec![Row::Item("Open".into(), Action::Launch(entry)), Row::Line];
+        if place.is_some_and(|p| p > 0) {
+            rows.push(Row::Item("Move to Front".into(), Action::First(entry)));
+        }
+        rows.push(Row::Item(if place.is_some() { "Unpin from Start" } else { "Pin to Start" }.into(), Action::PinStart(entry)));
+        rows.push(match kept {
+            Some((number, true)) => Row::Item("Remove from Dock".into(), Action::Unpin(number)),
+            _ => Row::Item("Keep in Dock".into(), Action::Keep(entry)),
+        });
         let page = pages::menu(Kit::new(&self.gfx, self.metrics.unit, self.look(), &mut self.texts), &rows);
         let mut at = windows::Win32::Foundation::POINT::default();
         unsafe {
@@ -360,13 +384,84 @@ impl Dock {
         self.open_panel(PanelKind::Menu, 0, room, page);
     }
 
-    /// Puts an app of the Launchpad on the dock for good.
+    /// The menu of a button at the bottom, above that button.
+    fn open_foot_menu(&mut self, button: Action, rows: &[Row]) {
+        let Some(place) = self.start.place_of(button) else { return };
+        let page = pages::menu(Kit::new(&self.gfx, self.metrics.unit, self.look(), &mut self.texts), rows);
+        let mut room = self.room_in_the_middle(0.0);
+        (room.top, room.bottom, room.at, room.hangs) = (self.metrics.monitor.y as f32, place.t - 6.0 * self.metrics.unit, place.cx(), None);
+        self.open_panel(PanelKind::Menu, 0, room, page);
+    }
+
+    /// Shows what is pinned to the Start menu.
+    pub(super) fn pin_start(&mut self) {
+        self.start.set_pins(self.settings.start.as_deref(), &self.settings.pins);
+        self.dirty = true;
+    }
+
+    /// Takes over another choice of the user: `first` moves the app to the front.
+    fn change_start(&mut self, entry: usize, first: bool) {
+        let Some(pin) = self.start.entries.get(entry).map(|e| e.pin.clone()) else { return };
+        let shown = || self.start.pinned.iter().map(|i| self.start.entries[*i].pin.clone()).collect();
+        let mut pins: Vec<Pin> = self.settings.start.clone().unwrap_or_else(shown);
+        let was = self.start.pinned.contains(&entry);
+        pins.retain(|p| p.id != pin.id && !pin.id.owns(&p.id));
+        match (first, was) {
+            (true, _) => pins.insert(0, pin),
+            (false, false) => pins.push(pin),
+            (false, true) => {}
+        }
+        self.settings.start = Some(pins);
+        self.settings.save();
+        self.pin_start();
+    }
+
+    /// Looks for the files opened lately, or forgets them.
+    pub(super) fn fetch_files(&mut self) {
+        let Some(post) = self.post.clone() else { return };
+        if !self.settings.is(Switch::Recent) {
+            self.start.files.clear();
+            self.start.touch();
+            return;
+        }
+        let side = self.start.icon_side();
+        let known: Vec<String> = self.start.files.iter().filter(|f| f.icon.is_some()).map(|f| f.recent.path.clone()).collect();
+        beside(move || {
+            let files = user::recent(start::RECENT).into_iter().map(|r| {
+                let new = !known.contains(&r.path);
+                let icon = new.then(|| icons::load(&r.path).ok()).flatten().map(|i| icons::shrink(i, side));
+                (r, icon)
+            });
+            post.send(Event::Files(files.collect()));
+        });
+    }
+
+    pub(super) fn set_files(&mut self, files: Vec<(user::Recent, Option<Icon>)>) {
+        if self.settings.is(Switch::Recent) {
+            let old = std::mem::take(&mut self.start.files);
+            self.start.files = files.into_iter().map(|(recent, icon)| {
+                let known = || old.iter().find(|f| f.recent.path == recent.path)?.icon.clone();
+                let icon = icon.and_then(|i| self.gfx.picture(i.size, i.size, &i.px, true).ok()).or_else(known);
+                start::File { recent, icon }
+            }).collect();
+            self.start.touch();
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn fetch_user(&self) {
+        let Some(post) = self.post.clone() else { return };
+        let side = (28.0 * self.metrics.unit).round() as u32;
+        beside(move || post.send(Event::User(user::name(), user::picture(side))));
+    }
+
+    /// Puts an app of the Start menu on the dock for good.
     fn keep(&mut self, entry: usize) {
         if let Some(number) = self.item_of(entry) {
             self.pin(number);
             return;
         }
-        let Some(pin) = self.launch.entries.get(entry).map(|e| e.pin.clone()) else { return };
+        let Some(pin) = self.start.entries.get(entry).map(|e| e.pin.clone()) else { return };
         self.next += 1;
         let app = App { id: pin.id.clone(), name: pin.name.clone(), pin: Some(pin), windows: Vec::new() };
         let at = self.divider();
@@ -384,7 +479,8 @@ impl Dock {
     }
 
     pub(super) fn set_apps(&mut self, all: Vec<Pin>) {
-        if self.launch.set_apps(all) {
+        if self.start.set_apps(all) {
+            self.pin_start();
             self.load_app_icons();
             self.refresh_panel();
             self.app.touch();
@@ -393,8 +489,8 @@ impl Dock {
 
     pub(super) fn load_app_icons(&self) {
         let Some(post) = self.post.clone() else { return };
-        let (missing, list) = (self.launch.missing(), self.launch.list);
-        let (side, tiles) = (self.launch.icon_side(), self.settings.is(Switch::Tiles));
+        let (missing, list) = (self.start.missing(), self.start.list);
+        let (side, tiles) = (self.start.icon_side(), self.settings.is(Switch::Tiles));
         beside(move || {
             unsafe {
                 // It is only for later, so everything else goes first.
@@ -462,6 +558,32 @@ impl Dock {
             Action::Do(what) => system::power(what),
             Action::Launch(i) => self.open_entry(i),
             Action::Keep(i) => self.keep(i),
+            Action::PinStart(i) => self.change_start(i, false),
+            Action::First(i) => self.change_start(i, true),
+            Action::OpenRecent(i) => {
+                let Some(path) = self.start.files.get(i).map(|f| f.recent.path.clone()) else { return };
+                self.close_start(false);
+                beside(move || {
+                    apps::open(&path);
+                });
+            }
+            Action::Account => {
+                let rows = [
+                    Row::Item("Account Settings…".into(), Action::Uri("ms-settings:yourinfo")),
+                    Row::Line,
+                    Row::Item("Lock".into(), Action::Lock),
+                    Row::Item("Sign Out…".into(), Action::Ask(system::Power::LogOut)),
+                ];
+                self.open_foot_menu(action, &rows);
+            }
+            Action::PowerMenu => {
+                let rows = [
+                    Row::Item("Sleep".into(), Action::Sleep),
+                    Row::Item("Shut Down…".into(), Action::Ask(system::Power::ShutDown)),
+                    Row::Item("Restart…".into(), Action::Ask(system::Power::Restart)),
+                ];
+                self.open_foot_menu(action, &rows);
+            }
             Action::FindFiles => {
                 let query = self.query.clone();
                 self.find_files(&query);
