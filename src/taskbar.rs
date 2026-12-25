@@ -76,19 +76,36 @@ pub fn peek() {
     }
 }
 
-/// Whether the user is still busy with the taskbar or what it opened.
-pub fn in_use() -> bool {
+/// What the user is doing with the taskbar after `peek`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Peek {
+    /// The cursor is on it, or on something it opened.
+    Busy,
+    /// It still has the keyboard, but the cursor is elsewhere.
+    Waiting,
+    Done,
+}
+
+pub fn peek_state() -> Peek {
+    let class_of = |window: HWND| unsafe {
+        let mut name = [0u16; 64];
+        let n = GetClassNameW(window, &mut name).max(0) as usize;
+        String::from_utf16_lossy(&name[..n])
+    };
+    // The flyout with hidden icons, and the menus of icons.
+    let opened = |class: &str| class.starts_with("TopLevelWindowForOverflow") || class == "NotifyIconOverflowWindow" || class == "#32768";
     unsafe {
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
-        let mut rect = RECT::default();
-        if taskbar().is_some_and(|w| GetWindowRect(w, &mut rect).is_ok()) && cursor.y >= rect.top && cursor.x >= rect.left && cursor.x < rect.right {
-            return true;
+        let below = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
+        let front = class_of(GetForegroundWindow());
+        if is_taskbar(below) || opened(&class_of(below)) || opened(&front) {
+            Peek::Busy
+        } else if front == "Shell_TrayWnd" {
+            Peek::Waiting
+        } else {
+            Peek::Done
         }
-        let mut name = [0u16; 64];
-        let n = GetClassNameW(GetForegroundWindow(), &mut name).max(0) as usize;
-        let class = String::from_utf16_lossy(&name[..n]);
-        class == "Shell_TrayWnd" || class.starts_with("TopLevelWindowForOverflow") || class == "NotifyIconOverflowWindow" || class == "#32768"
     }
 }
 

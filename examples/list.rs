@@ -16,6 +16,6 @@ fn main() {
     println!("listing took {first:?}, then {:?}", t.elapsed());
     for win in all {
         let pin = pins.iter().find(|p| p.id.owns(&win.id)).map(|p| p.name.as_str()).unwrap_or("-");
-        println!("WIN {:<24} model={} exe={} pin={pin}", name_of(&win.id, Some(win.handle)), win.id.model, win.id.exe);
+        println!("WIN {:<24} model={} exe={} pin={pin} icon={:?}", name_of(&win.id, Some(win.handle)), win.id.model, win.id.exe, win.id.places().iter().find_map(|p| glass_dock::icons::load(p).ok()).map(|i| i.size));
     }
 }

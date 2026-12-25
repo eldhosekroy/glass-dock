@@ -546,6 +546,7 @@ impl Frame<'_> {
             uv: [-pad, -pad * on.w() / on.h(), 1.0 + pad, 1.0 + pad * on.w() / on.h()],
             color: look.color,
             a: [look.opacity, look.bright, look.shadow, blur],
+            b: [if on.w() == picture.w { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0],
             ..Default::default()
         };
         self.draw(&self.gfx.quad, 4, &self.gfx.sprite, [Some(picture), None], quad);

@@ -8,7 +8,7 @@ use crate::motion::*;
 use crate::panel::{Action, Panel, Room, Row};
 use crate::settings::{self, Settings};
 use crate::status::{self, Battery, Net, Sound, Volume};
-use crate::taskbar;
+use crate::taskbar::{self, Peek};
 use crate::wallpaper::{self, Area, Loaded, Strip, Wanted};
 use crate::work::{beside, Button, Event, From, Post};
 use windows::core::Result;
@@ -45,6 +45,8 @@ const TIMER_NOTE: usize = 8;
 /// A new wallpaper is written in small steps; this long after one, it is worth a look.
 const WALLPAPER_PAUSE: u32 = 60;
 const WALLPAPER_TRIES: u32 = 18;
+/// The Windows taskbar goes away again after this many quarter seconds.
+const PEEKS: u32 = 10;
 /// Seconds until an app that shows no window stops hopping.
 const PATIENCE: f32 = 9.0;
 
@@ -232,6 +234,8 @@ pub struct Dock {
     shown: Spring,
     full_screen: bool,
     peeking: bool,
+    /// Quarter seconds since the cursor left the Windows taskbar.
+    peeks: u32,
     /// The dock hides itself and the cursor is not on it.
     away: bool,
 
@@ -326,6 +330,7 @@ impl Dock {
             shown: Spring::new(0.0, SOFT),
             full_screen: false,
             peeking: false,
+            peeks: 0,
             away: false,
             panel: None,
             genie: None,
@@ -913,7 +918,7 @@ impl Dock {
             Event::Windows => self.timer(TIMER_SYNC, 30),
             Event::Front(window) => {
                 let ours = [self.handles.panel, self.handles.touch, self.handles.show].iter().any(|h| h.0 as isize == window);
-                if !ours && window != self.front {
+                if !ours && window != 0 && window != self.front && !taskbar::is_taskbar(apps::hwnd(window)) {
                     self.front = window;
                     self.mark_front();
                     self.timer(TIMER_SYNC, 30); // the order of the windows changed
@@ -1031,11 +1036,24 @@ impl Dock {
                 }
             }
             TIMER_PEEK => {
-                if taskbar::in_use() {
+                self.peeks = match taskbar::peek_state() {
+                    Peek::Busy => 0,
+                    Peek::Waiting => self.peeks + 1,
+                    Peek::Done => PEEKS,
+                };
+                if self.peeks < PEEKS {
                     self.timer(TIMER_PEEK, 250);
                 } else {
                     self.peeking = false;
                     taskbar::conceal();
+                    // Back to the app from before, unless another was chosen.
+                    if taskbar::peek_state() == Peek::Waiting {
+                        let open = self.windows.list();
+                        let last = open.iter().map(|w| w.handle).filter(|w| !apps::is_minimized(*w));
+                        if let Some(window) = last.clone().find(|w| *w == self.front).or(last.clone().next()) {
+                            apps::show(window);
+                        }
+                    }
                     self.aim();
                 }
             }
@@ -1107,7 +1125,8 @@ impl Dock {
             self.wave_at.to = x;
         }
         // An open panel keeps its icon large.
-        self.wave_on.to = if on_item || self.panel.is_some() { 1.0 } else { 0.0 };
+        let held = self.panel.as_ref().is_some_and(|p| p.owner != 0);
+        self.wave_on.to = if on_item || held { 1.0 } else { 0.0 };
         if self.hover != was {
             self.hover_changed(was);
         }
@@ -1227,6 +1246,7 @@ impl Dock {
             }
             (Button::Left, Some(spot)) => {
                 self.close_panel();
+                self.note_on.to = 0.0;
                 match spot {
                     Spot::Item(number) => match self.item(number).map(|i| &i.kind) {
                         Some(Kind::Start) => taskbar::press(&[VK_LWIN]),
@@ -1237,6 +1257,7 @@ impl Dock {
                     Spot::Clock => taskbar::press(&[VK_LWIN, VK_N]),
                     Spot::Tray => {
                         self.peeking = true;
+                        self.peeks = 0;
                         self.point(None);
                         self.aim();
                         taskbar::peek();

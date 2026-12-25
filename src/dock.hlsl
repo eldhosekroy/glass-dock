@@ -112,9 +112,16 @@ float4 glass(Out i) : SV_Target {
 
 // ---------------------------------------------------------------------------
 // A picture. color tints it. a = opacity, brightness, shadow, blur of the shadow
+// b.x = 1 if it is drawn smaller or larger than it is
 
 float4 sprite(Out i) : SV_Target {
-    float4 t = pic.SampleBias(clear, i.uv, -0.6);
+    // Four samples inside each pixel: sharp, but edges stay smooth in motion.
+    float2 dx = ddx(i.uv) * b.x, dy = ddy(i.uv) * b.x;
+    float4 t = pic.SampleBias(clear, i.uv + 0.125 * dx + 0.375 * dy, -0.9 * b.x)
+             + pic.SampleBias(clear, i.uv - 0.125 * dx - 0.375 * dy, -0.9 * b.x)
+             + pic.SampleBias(clear, i.uv + 0.375 * dx - 0.125 * dy, -0.9 * b.x)
+             + pic.SampleBias(clear, i.uv - 0.375 * dx + 0.125 * dy, -0.9 * b.x);
+    t *= 0.25;
     t.rgb *= a.y;
     t *= float4(color.rgb * color.a, color.a);
     if (a.z > 0) {
