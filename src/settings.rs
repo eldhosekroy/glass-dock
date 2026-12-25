@@ -1,0 +1,64 @@
+//! What the dock remembers, kept in the user's registry.
+
+use crate::apps::{self, Pin};
+use crate::registry::*;
+use crate::taskbar::KEY;
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "GlassDock";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// 0 = small, 1 = medium, 2 = large.
+    pub size: usize,
+    /// How much icons grow under the cursor. 0 = not at all.
+    pub magnify: usize,
+    pub auto_hide: bool,
+    /// Hide the Windows taskbar while the dock runs.
+    pub replace: bool,
+    /// Pour windows into the dock when they are minimised from it.
+    pub genie: bool,
+    pub pins: Vec<Pin>,
+}
+
+impl Settings {
+    /// The first time, the dock starts with what is pinned to the taskbar.
+    pub fn load() -> Settings {
+        let on = |name, default: bool| read_number(KEY, name).map_or(default, |v| v != 0);
+        let choice = |name, default: u32| read_number(KEY, name).unwrap_or(default).min(2) as usize;
+        Settings {
+            size: choice("Size", 1),
+            magnify: choice("Magnify", 2),
+            auto_hide: on("AutoHide", false),
+            replace: on("ReplaceTaskbar", true),
+            genie: on("Genie", true),
+            pins: read_text(KEY, "Pins").map_or_else(apps::taskbar_pins, |t| apps::read_pins(&t)),
+        }
+    }
+
+    pub fn save(&self) {
+        write_number(KEY, "Size", self.size as u32);
+        write_number(KEY, "Magnify", self.magnify as u32);
+        write_number(KEY, "AutoHide", self.auto_hide as u32);
+        write_number(KEY, "ReplaceTaskbar", self.replace as u32);
+        write_number(KEY, "Genie", self.genie as u32);
+        write_text(KEY, "Pins", &apps::save_pins(&self.pins));
+    }
+}
+
+fn startup_line() -> String {
+    std::env::current_exe().map(|exe| format!("\"{}\"", exe.display())).unwrap_or_default()
+}
+
+/// Whether Windows starts this copy of the dock at sign-in.
+pub fn starts_with_windows() -> bool {
+    read_text(RUN_KEY, RUN_NAME).is_some_and(|line| line.eq_ignore_ascii_case(&startup_line()))
+}
+
+pub fn set_start_with_windows(on: bool) {
+    if on {
+        write_text(RUN_KEY, RUN_NAME, &startup_line());
+    } else {
+        delete(RUN_KEY, RUN_NAME);
+    }
+}

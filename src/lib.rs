@@ -1,5 +1,13 @@
+pub mod apps;
+pub mod dock;
+pub mod genie;
 pub mod gfx;
 pub mod icons;
 pub mod motion;
+pub mod panel;
 pub mod registry;
+pub mod settings;
+pub mod status;
+pub mod taskbar;
 pub mod wallpaper;
+pub mod work;

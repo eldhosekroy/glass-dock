@@ -12,6 +12,9 @@ path = "src/lib.rs"
 name = "GlassDock"
 path = "src/main.rs"
 
+[dependencies]
+windows-core = "0.58" # used by the code that `windows` generates
+
 [dependencies.windows]
 version = "0.58" # newer ones need an assembler to build with the GNU toolchain
 features = [
@@ -20,6 +23,7 @@ features = [
     "Foundation_Numerics",
     "Networking_Connectivity",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -34,6 +38,7 @@ features = [
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
+    "Win32_Storage_Xps",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

@@ -441,7 +441,7 @@ impl Gfx {
             self.ctx.RSSetViewports(Some(&[port]));
             self.ctx.ClearRenderTargetView(&target.rtv, &[0.0; 4]);
         }
-        Frame { gfx: self, unit, view: [2.0 / target.w as f32, 2.0 / target.h as f32, unit, 0.0] }
+        Frame { gfx: self, unit, lift: 0.0, view: [2.0 / target.w as f32, 2.0 / target.h as f32, unit, 0.0] }
     }
 }
 
@@ -497,6 +497,8 @@ impl Default for SpriteLook {
 pub struct Frame<'a> {
     gfx: &'a Gfx,
     pub unit: f32,
+    /// Everything is drawn this much lower.
+    pub lift: f32,
     view: [f32; 4],
 }
 
@@ -519,6 +521,7 @@ impl Frame<'_> {
     }
 
     pub fn glass(&self, on: Rect, look: &GlassLook, back: &Backdrop) {
+        let on = on.moved(0.0, self.lift);
         let around = on.grow(30.0 * self.unit);
         let quad = Quad {
             rect: [around.l, around.t, around.w(), around.h()],
@@ -533,6 +536,7 @@ impl Frame<'_> {
     }
 
     pub fn sprite(&self, on: Rect, picture: &Picture, look: &SpriteLook) {
+        let on = on.moved(0.0, self.lift);
         // Room for the shadow, which reaches past the picture.
         let pad = if look.shadow > 0.0 { 0.12 } else { 0.0 };
         let around = on.grow(on.w() * pad);
@@ -554,6 +558,7 @@ impl Frame<'_> {
     }
 
     pub fn plain(&self, on: Rect, radius: f32, color: Color, rim: f32) {
+        let on = on.moved(0.0, self.lift);
         let around = on.grow(1.0);
         let quad = Quad {
             rect: [around.l, around.t, around.w(), around.h()],

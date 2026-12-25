@@ -1,0 +1,419 @@
+//! Which apps are open, which are pinned, and how to open, show and close them.
+
+use crate::icons;
+use crate::registry;
+use crate::wallpaper::take_string;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use windows::core::{w, Interface, Result, HSTRING, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath};
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// What makes two windows belong to the same app.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppId {
+    /// The name an app gives itself for the taskbar. Many have none.
+    pub model: String,
+    pub exe: String,
+}
+
+impl AppId {
+    /// Whether a window with the identity `other` belongs to this app.
+    pub fn owns(&self, other: &AppId) -> bool {
+        let same_exe = !self.exe.is_empty() && self.exe.eq_ignore_ascii_case(&other.exe);
+        if self.model.is_empty() || other.model.is_empty() {
+            return same_exe;
+        }
+        if self.model.eq_ignore_ascii_case(&other.model) {
+            return true;
+        }
+        // "Chrome.UserData.Profile1" is still Chrome, but a web app installed
+        // with Chrome ("Chrome._crx_…") is an app of its own.
+        let web_app = |s: &str| s.contains("_crx_");
+        let (a, b) = (self.model.to_lowercase(), other.model.to_lowercase());
+        same_exe && !web_app(&a) && !web_app(&b) && (a.starts_with(&b) || b.starts_with(&a))
+    }
+
+    /// Whether this is a packaged (Store) app.
+    fn packaged(&self) -> bool {
+        self.model.contains('!')
+    }
+
+    /// Everything Explorer may know this app by, best first.
+    pub fn places(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        if !self.model.is_empty() {
+            all.push(format!(r"shell:AppsFolder\{}", self.model));
+        }
+        if !self.exe.is_empty() && !self.packaged() {
+            all.push(self.exe.clone());
+        }
+        all
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Window {
+    pub handle: isize,
+    pub id: AppId,
+}
+
+pub fn hwnd(handle: isize) -> HWND {
+    HWND(handle as *mut c_void)
+}
+
+// ---------------------------------------------------------------------------
+// Open windows.
+
+/// Remembers which app each window belongs to, so that it is only asked once.
+#[derive(Default)]
+pub struct Windows {
+    known: HashMap<isize, (u32, AppId)>,
+}
+
+impl Windows {
+    /// All windows that belong on a taskbar, the one in front first.
+    pub fn list(&mut self) -> Vec<Window> {
+        let mut found: Vec<isize> = Vec::new();
+        unsafe extern "system" fn each(window: HWND, list: LPARAM) -> BOOL {
+            if belongs_on_taskbar(window) {
+                (*(list.0 as *mut Vec<isize>)).push(window.0 as isize);
+            }
+            true.into()
+        }
+        unsafe {
+            let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
+        }
+        self.known.retain(|handle, _| found.contains(handle));
+        found.into_iter().filter_map(|handle| Some(Window { handle, id: self.identify(handle)? })).collect()
+    }
+
+    fn identify(&mut self, handle: isize) -> Option<AppId> {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd(handle), Some(&mut pid)) };
+        if let Some((known, id)) = self.known.get(&handle) {
+            // Windows reuses handles, so the process has to match too.
+            if *known == pid {
+                return Some(id.clone());
+            }
+        }
+        let id = identify(hwnd(handle), pid)?;
+        self.known.insert(handle, (pid, id.clone()));
+        Some(id)
+    }
+}
+
+unsafe fn belongs_on_taskbar(window: HWND) -> bool {
+    if !IsWindowVisible(window).as_bool() {
+        return false;
+    }
+    let style = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
+    let wants = style.contains(WS_EX_APPWINDOW);
+    if style.contains(WS_EX_TOOLWINDOW) || (style.contains(WS_EX_NOACTIVATE) && !wants) {
+        return false;
+    }
+    if !wants && GetWindow(window, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+        return false;
+    }
+    if GetWindowTextLengthW(window) == 0 || !GetPropW(window, w!("ITaskList_Deleted")).is_invalid() {
+        return false;
+    }
+    // Hidden by Windows itself: on another virtual desktop, or a suspended app.
+    let mut cloaked = 0u32;
+    let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+    cloaked == 0
+}
+
+fn identify(window: HWND, pid: u32) -> Option<AppId> {
+    let mut id = process(pid);
+    unsafe {
+        if let Ok(store) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(window) {
+            if let Some(model) = store.GetValue(&PKEY_AppUserModel_ID).ok().map(|v| v.to_string()).filter(|s| !s.is_empty()) {
+                id.model = model;
+            }
+        }
+        if id.exe.to_lowercase().ends_with(r"\applicationframehost.exe") {
+            // The frame of a Store app. The app itself is a window inside it,
+            // which arrives a moment later.
+            if let Ok(inside) = FindWindowExW(window, None, w!("Windows.UI.Core.CoreWindow"), None) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(inside, Some(&mut pid));
+                let app = process(pid);
+                id.exe = app.exe;
+                if id.model.is_empty() {
+                    id.model = app.model;
+                }
+            }
+            if id.model.is_empty() {
+                return None;
+            }
+        }
+    }
+    (!id.exe.is_empty() || !id.model.is_empty()).then_some(id)
+}
+
+fn process(pid: u32) -> AppId {
+    let mut id = AppId::default();
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return id };
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size).is_ok() {
+            id.exe = lasting_path(String::from_utf16_lossy(&buf[..size as usize]));
+        }
+        let mut size = buf.len() as u32;
+        if GetApplicationUserModelId(process, &mut size, PWSTR(buf.as_mut_ptr())) == ERROR_SUCCESS {
+            id.model = String::from_utf16_lossy(&buf[..(size as usize).saturating_sub(1)]);
+        }
+        let _ = CloseHandle(process);
+    }
+    id
+}
+
+/// Some apps live in a new folder after each update, `App\\app-1.2.3\\App.exe`, and
+/// keep a starter beside it, `App\\App.exe`. The starter is the one to remember.
+fn lasting_path(exe: String) -> String {
+    let mut parts: Vec<&str> = exe.split('\\').collect();
+    let version = |s: &str| s.strip_prefix("app-").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+    if parts.len() > 2 && version(parts[parts.len() - 2]) {
+        parts.remove(parts.len() - 2);
+        let starter = parts.join("\\");
+        if std::path::Path::new(&starter).is_file() {
+            return starter;
+        }
+    }
+    exe
+}
+
+pub fn title(handle: isize) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd(handle), &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn exists(handle: isize) -> bool {
+    unsafe { IsWindow(hwnd(handle)).as_bool() }
+}
+
+pub fn is_minimized(handle: isize) -> bool {
+    unsafe { IsIconic(hwnd(handle)).as_bool() }
+}
+
+/// Brings a window to the front, also when it is minimised.
+pub fn show(handle: isize) {
+    unsafe {
+        let window = hwnd(handle);
+        if IsIconic(window).as_bool() {
+            // Not SW_RESTORE directly: a window that hangs would hang the dock.
+            let _ = ShowWindowAsync(window, SW_RESTORE);
+        }
+        let front = GetLastActivePopup(window);
+        let front = if IsWindowVisible(front).as_bool() { front } else { window };
+        let _ = SetForegroundWindow(front);
+    }
+}
+
+pub fn minimize(handle: isize) {
+    unsafe {
+        let _ = ShowWindowAsync(hwnd(handle), SW_MINIMIZE);
+    }
+}
+
+/// Asks a window to close, like its X button.
+pub fn close(handle: isize) {
+    unsafe {
+        let _ = PostMessageW(hwnd(handle), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+    }
+}
+
+/// Opens a program, a shortcut or a Store app. Can take a while.
+pub fn open(target: &str) -> bool {
+    let result = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };
+    result.0 as isize > 32
+}
+
+// ---------------------------------------------------------------------------
+// Pinned apps.
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pin {
+    pub name: String,
+    pub id: AppId,
+    /// A shortcut that opens it, if there is one.
+    pub link: String,
+}
+
+impl Pin {
+    /// Everything that may open this app or have its icon, best first.
+    pub fn places(&self) -> Vec<String> {
+        let mut all = self.id.places();
+        if !self.link.is_empty() && std::path::Path::new(&self.link).is_file() {
+            all.insert(0, self.link.clone());
+        }
+        all
+    }
+
+    fn to_line(&self) -> String {
+        [&self.name, &self.id.model, &self.id.exe, &self.link].map(|s| s.replace(['\t', '\n'], " ")).join("\t")
+    }
+
+    fn from_line(line: &str) -> Option<Pin> {
+        let mut parts = line.split('\t').map(str::to_string);
+        let (name, model, exe, link) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        Some(Pin { name, id: AppId { model, exe }, link })
+    }
+}
+
+/// The pins as one text, for the registry.
+pub fn save_pins(pins: &[Pin]) -> String {
+    pins.iter().map(Pin::to_line).collect::<Vec<_>>().join("\n")
+}
+
+pub fn read_pins(text: &str) -> Vec<Pin> {
+    text.lines().filter_map(Pin::from_line).collect()
+}
+
+/// What is pinned to the Windows taskbar, in the same order. Only reads.
+pub fn taskbar_pins() -> Vec<Pin> {
+    let blob = registry::read_bytes(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband", "Favorites");
+    let mut pins: Vec<Pin> = item_lists(&blob.unwrap_or_default())
+        .iter()
+        .filter_map(|list| unsafe {
+            // The shortcut's data must end with a zero length, or Windows would
+            // read past it.
+            let item: IShellItem2 = SHCreateItemFromIDList(list.as_ptr() as *const ITEMIDLIST).ok()?;
+            read_pin(&item).ok()
+        })
+        .collect();
+    if pins.is_empty() {
+        let mut links: Vec<PathBuf> = std::fs::read_dir(pinned_folder())
+            .map(|all| all.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "lnk")).collect())
+            .unwrap_or_default();
+        links.sort();
+        pins = links.iter().filter_map(|p| pin_from_file(&p.to_string_lossy())).collect();
+    }
+    pins
+}
+
+fn pinned_folder() -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
+}
+
+fn pin_from_file(path: &str) -> Option<Pin> {
+    unsafe {
+        let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        read_pin(&item).ok()
+    }
+}
+
+unsafe fn read_pin(item: &IShellItem2) -> Result<Pin> {
+    let text = |key: &PROPERTYKEY| item.GetString(key).map(take_string).unwrap_or_default();
+    let plain: IShellItem = item.cast()?;
+    let path = plain.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).map(take_string)?;
+    let name = plain.GetDisplayName(SIGDN_NORMALDISPLAY).map(take_string)?;
+    let link = if path.to_lowercase().ends_with(".lnk") { path } else { String::new() };
+    let target = text(&PKEY_Link_TargetParsingPath);
+    // Only real programs count; a shortcut can also point to a web page.
+    let exe = if target.to_lowercase().ends_with(".exe") { target } else { String::new() };
+    let mut id = AppId { model: text(&PKEY_AppUserModel_ID), exe };
+    if id.exe.is_empty() && id.model.eq_ignore_ascii_case("Microsoft.Windows.Explorer") {
+        id.exe = format!(r"{}\explorer.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+    }
+    let name = name.strip_suffix(".lnk").unwrap_or(&name).to_string();
+    Ok(Pin { name, id, link })
+}
+
+/// Splits Explorer's list of pins: for each a zero byte, a length, and the shell's
+/// address of the item. Everything is checked, as the format is not documented.
+fn item_lists(blob: &[u8]) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    let mut rest = blob;
+    while rest.len() > 5 && rest[0] == 0 {
+        let size = u32::from_le_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
+        let Some(list) = rest[5..].get(..size) else { break };
+        if well_formed(list) {
+            all.push(list.to_vec());
+        }
+        rest = &rest[5 + size..];
+    }
+    all
+}
+
+/// Whether the parts of a shell address fit into it and end with a zero length.
+fn well_formed(mut list: &[u8]) -> bool {
+    while list.len() >= 2 {
+        let size = u16::from_le_bytes([list[0], list[1]]) as usize;
+        if size == 0 {
+            return true;
+        }
+        match list.get(size..) {
+            Some(rest) if size > 2 => list = rest,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A name for an app that was never pinned.
+pub fn name_of(id: &AppId, window: Option<isize>) -> String {
+    let from_apps = (!id.model.is_empty()).then(|| icons::name_of(&format!(r"shell:AppsFolder\{}", id.model)).ok()).flatten();
+    from_apps
+        .or_else(|| icons::describe(&id.exe))
+        .or_else(|| window.map(title).filter(|t| !t.is_empty()))
+        .unwrap_or_else(|| {
+            let file = id.exe.rsplit('\\').next().unwrap_or_default();
+            file.strip_suffix(".exe").unwrap_or(file).to_string()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(model: &str, exe: &str) -> AppId {
+        AppId { model: model.into(), exe: exe.into() }
+    }
+
+    #[test]
+    fn windows_find_their_app() {
+        let chrome = id("Chrome", r"C:\chrome.exe");
+        assert!(chrome.owns(&id("", r"c:\CHROME.exe")));
+        assert!(chrome.owns(&id("Chrome.UserData.Profile1", r"C:\chrome.exe")));
+        assert!(!chrome.owns(&id("Chrome._crx_abc", r"C:\chrome.exe")));
+        assert!(!chrome.owns(&id("Other", r"C:\chrome.exe")));
+        assert!(!id("", "").owns(&id("", "")));
+        assert!(id("A!App", "").owns(&id("a!app", r"C:\a.exe")));
+    }
+
+    #[test]
+    fn pins_survive_saving() {
+        let pins = vec![
+            Pin { name: "File Explorer".into(), id: id("Microsoft.Windows.Explorer", ""), link: r"C:\a b\x.lnk".into() },
+            Pin { name: "Tab\there".into(), id: id("", r"C:\x.exe"), link: String::new() },
+        ];
+        let back = read_pins(&save_pins(&pins));
+        assert_eq!(back[0], pins[0]);
+        assert_eq!(back[1].name, "Tab here");
+        assert_eq!(read_pins("broken line\n"), vec![]);
+    }
+
+    #[test]
+    fn damaged_pin_lists_are_ignored() {
+        let list = [4u8, 0, 1, 2, 0, 0]; // one part of four bytes, then the end
+        let mut blob = vec![0u8, 6, 0, 0, 0];
+        blob.extend_from_slice(&list);
+        assert_eq!(item_lists(&blob), vec![list.to_vec()]);
+        blob.push(0xff);
+        assert_eq!(item_lists(&blob).len(), 1);
+        assert!(item_lists(&[0, 255, 0, 0, 0, 1, 2]).is_empty()); // too long
+        assert!(!well_formed(&[9, 0, 1, 2]) && !well_formed(&[1, 0, 0, 0]) && !well_formed(&[]));
+    }
+}

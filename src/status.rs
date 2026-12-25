@@ -1,0 +1,235 @@
+//! Clock, battery, network and volume. Windows reports every change, so nothing
+//! is checked over and over.
+
+use crate::work::{Event, Post};
+use windows::core::{implement, Result, HSTRING, PCWSTR};
+use windows::Networking::Connectivity::{NetworkInformation, NetworkStatusChangedEventHandler};
+use windows::Win32::Foundation::{HANDLE, HWND, SYSTEMTIME};
+use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, ENUM_DATE_FORMATS_FLAGS, TIME_NOSECONDS};
+use windows::Win32::Media::Audio::Endpoints::*;
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Power::*;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING};
+use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Net {
+    #[default]
+    Offline,
+    /// Signal strength, 0 to 4.
+    Wifi(u8),
+    Wired,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Volume {
+    pub level: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Battery {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+// ---------------------------------------------------------------------------
+
+/// Time and date the way the user has set them in Windows.
+pub fn clock() -> (String, String) {
+    let now = unsafe { GetLocalTime() };
+    (time_text(&now), date_text(&now, "ddd d MMM"))
+}
+
+/// For the label above the clock.
+pub fn full_date() -> String {
+    date_text(&unsafe { GetLocalTime() }, "dddd d MMMM yyyy")
+}
+
+fn time_text(now: &SYSTEMTIME) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(now), PCWSTR::null(), Some(&mut buf)) };
+    String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)])
+}
+
+fn date_text(now: &SYSTEMTIME, format: &str) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe {
+        GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), Some(now), &HSTRING::from(format), Some(&mut buf), PCWSTR::null())
+    };
+    String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)])
+}
+
+/// Milliseconds until the clock has to change.
+pub fn until_next_minute() -> u32 {
+    let now = unsafe { GetLocalTime() };
+    60_000 - (now.wSecond as u32 * 1000 + now.wMilliseconds as u32).min(59_990)
+}
+
+// ---------------------------------------------------------------------------
+
+/// `None` on a PC without a battery.
+pub fn battery() -> Option<Battery> {
+    let mut now = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut now).ok()? };
+    const NO_BATTERY: u8 = 128;
+    if now.BatteryFlag & NO_BATTERY != 0 || now.BatteryLifePercent > 100 {
+        return None;
+    }
+    Some(Battery { percent: now.BatteryLifePercent, charging: now.ACLineStatus == 1 })
+}
+
+/// Sends WM_POWERBROADCAST to the window when the battery changes.
+pub fn watch_battery(window: HWND) {
+    for what in [GUID_BATTERY_PERCENTAGE_REMAINING, GUID_ACDC_POWER_SOURCE] {
+        unsafe {
+            let _ = RegisterPowerSettingNotification(HANDLE(window.0), &what, DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+pub fn network() -> Net {
+    let read = || -> Result<Net> {
+        let profile = NetworkInformation::GetInternetConnectionProfile()?;
+        if profile.IsWlanConnectionProfile()? {
+            let bars = profile.GetSignalBars().and_then(|b| b.Value()).unwrap_or(4);
+            return Ok(Net::Wifi(bars.min(4)));
+        }
+        Ok(Net::Wired)
+    };
+    // An error means that there is no connection.
+    read().unwrap_or_default()
+}
+
+/// Posts `Event::Net` after each change. Works until the app ends.
+pub fn watch_network(post: Post) {
+    let handler = NetworkStatusChangedEventHandler::new(move |_| {
+        post.send(Event::Net(network()));
+        Ok(())
+    });
+    let _ = NetworkInformation::NetworkStatusChanged(&handler);
+}
+
+// ---------------------------------------------------------------------------
+
+/// The volume of the speakers or headphones in use.
+pub struct Sound {
+    devices: IMMDeviceEnumerator,
+    volume: Option<(IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
+    post: Post,
+}
+
+impl Sound {
+    pub fn new(post: Post) -> Result<Sound> {
+        unsafe {
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let watcher: IMMNotificationClient = DeviceWatcher { post: post.clone() }.into();
+            devices.RegisterEndpointNotificationCallback(&watcher)?;
+            let mut sound = Sound { devices, volume: None, post };
+            sound.connect();
+            Ok(sound)
+        }
+    }
+
+    /// Follows the current device. Call again after `Event::SoundDevice`.
+    pub fn connect(&mut self) {
+        unsafe {
+            if let Some((volume, watcher)) = self.volume.take() {
+                let _ = volume.UnregisterControlChangeNotify(&watcher);
+            }
+            let find = || -> Result<_> {
+                let device = self.devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+                let watcher: IAudioEndpointVolumeCallback = VolumeWatcher { post: self.post.clone() }.into();
+                volume.RegisterControlChangeNotify(&watcher)?;
+                Ok((volume, watcher))
+            };
+            self.volume = find().ok();
+        }
+    }
+
+    pub fn read(&self) -> Option<Volume> {
+        let (volume, _) = self.volume.as_ref()?;
+        unsafe {
+            Some(Volume { level: volume.GetMasterVolumeLevelScalar().ok()?, muted: volume.GetMute().ok()?.as_bool() })
+        }
+    }
+
+    pub fn change(&self, by: f32) {
+        let Some((volume, _)) = &self.volume else { return };
+        unsafe {
+            if let Ok(now) = volume.GetMasterVolumeLevelScalar() {
+                let _ = volume.SetMasterVolumeLevelScalar((now + by).clamp(0.0, 1.0), std::ptr::null());
+                if by > 0.0 {
+                    let _ = volume.SetMute(false, std::ptr::null());
+                }
+            }
+        }
+    }
+
+    pub fn toggle_mute(&self) {
+        let Some((volume, _)) = &self.volume else { return };
+        unsafe {
+            if let Ok(muted) = volume.GetMute() {
+                let _ = volume.SetMute(!muted.as_bool(), std::ptr::null());
+            }
+        }
+    }
+}
+
+#[implement(IAudioEndpointVolumeCallback)]
+struct VolumeWatcher {
+    post: Post,
+}
+
+impl IAudioEndpointVolumeCallback_Impl for VolumeWatcher_Impl {
+    fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+        if let Some(data) = unsafe { data.as_ref() } {
+            self.post.send(Event::Volume(Some(Volume { level: data.fMasterVolume, muted: data.bMuted.as_bool() })));
+        }
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceWatcher {
+    post: Post,
+}
+
+impl IMMNotificationClient_Impl for DeviceWatcher_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
+        if flow == eRender && role == eConsole {
+            self.post.send(Event::SoundDevice);
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_is_never_late() {
+        let wait = until_next_minute();
+        assert!((1..=60_000).contains(&wait));
+        let (time, date) = clock();
+        assert!(time.contains(|c: char| c.is_ascii_digit()) && !date.is_empty());
+    }
+}
