@@ -661,15 +661,31 @@ impl Dock {
         let Some(app) = self.item(number).and_then(|i| i.app_mut()) else { return };
         let (places, id, named) = (places(app), app.id.clone(), !app.name.is_empty());
         beside(move || {
-            let icon = places.iter().find_map(|p| icons::load(p).ok());
+            // Explorer sometimes needs a second try, above all right after an app
+            // was installed or updated.
+            let load = |_| {
+                let icon = places.iter().find_map(|p| icons::load(p).ok());
+                if icon.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                icon
+            };
+            let icon = (0..3).find_map(load).or_else(|| window.and_then(icons::of_window));
             let name = (!named).then(|| apps::name_of(&id, window));
+            let first = icon.clone();
             post.send(Event::Icon(number, icon, name));
+            // Explorer can be wrong while it is busy. Now it has had some time.
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            let again = load(0).filter(|icon| Some(icon) != first.as_ref());
+            if again.is_some() {
+                post.send(Event::Icon(number, again, None));
+            }
         });
     }
 
-    /// Loads the icons of everything pinned.
+    /// Loads the icons of everything pinned. Other apps get theirs when they open.
     pub fn fetch_all(&mut self) {
-        let all: Vec<u32> = self.items.iter().filter(|i| i.app().is_some() && i.icon.is_none()).map(|i| i.number).collect();
+        let all: Vec<u32> = self.items.iter().filter(|i| i.pinned() && i.icon.is_none()).map(|i| i.number).collect();
         for number in all {
             self.fetch(number, None);
         }
@@ -842,12 +858,13 @@ impl Dock {
             all.push(whole(Rect { t: edge - 2.0, b: edge, ..glass }));
             all.push(whole(Rect { t: edge - 2.0, b: edge, ..status }));
         } else {
-            let high = if matches!(self.hover, Some(Spot::Item(_))) || self.drag.is_some() {
-                m.icon * m.gain + 2.0 * m.unit
-            } else {
-                0.0
-            };
-            all.push(whole(Rect { t: glass.t - high, b: edge, ..glass }));
+            let on_item = matches!(self.hover, Some(Spot::Item(_))) || self.drag.is_some();
+            let high = if on_item { m.icon * m.gain + 2.0 * m.unit } else { 0.0 };
+            // Telling Windows is slow, so while the glass changes its width this
+            // is done in large steps.
+            let step = if on_item || self.wave_on.moving() { 48.0 } else { 1.0 };
+            let (l, r) = ((glass.l / step).floor() * step, (glass.r / step).ceil() * step);
+            all.push(whole(Rect { l, t: glass.t - high, r, b: edge }));
             all.push(whole(Rect { b: edge, r: m.monitor.w as f32, ..status }));
         }
         if all != self.touch_area && !self.handles.touch.is_invalid() {
@@ -1058,6 +1075,8 @@ impl Dock {
                 }
             }
             TIMER_WALLPAPER => self.ask_backdrop(),
+            // Takes a moment, so it waits until nobody is looking.
+            TIMER_TRIM if self.moving() || self.hover.is_some() || self.panel.is_some() => self.timer(TIMER_TRIM, 4000),
             TIMER_TRIM => {
                 self.gfx.trim();
                 unsafe {

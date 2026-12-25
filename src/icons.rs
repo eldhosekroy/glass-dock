@@ -9,6 +9,7 @@ use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingN
 pub const SIZE_PX: usize = 256;
 
 /// A square icon: B, G, R, A, multiplied by alpha.
+#[derive(Clone, PartialEq)]
 pub struct Icon {
     pub size: u32,
     pub px: Vec<u8>,
@@ -16,6 +17,13 @@ pub struct Icon {
 
 /// The icon of anything Explorer can show, by its path. The thread must have COM.
 pub fn load(path: &str) -> Result<Icon> {
+    // Reading a program directly is quicker, and does not depend on Explorer,
+    // which can answer with a standard icon while it is busy.
+    if path.to_lowercase().ends_with(".exe") {
+        if let Some(icon) = of_program(path) {
+            return Ok(icon);
+        }
+    }
     unsafe {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
         let side = SIZE_PX as i32;
@@ -25,6 +33,61 @@ pub fn load(path: &str) -> Result<Icon> {
         let (w, h, px) = pixels.ok_or(E_FAIL)?;
         Ok(fit(&px, w, h))
     }
+}
+
+/// The icon a window shows in its title bar. Small, but better than none.
+pub fn of_window(handle: isize) -> Option<Icon> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let window = crate::apps::hwnd(handle);
+        let mut found = 0usize;
+        // A window that hangs must not hang this too.
+        SendMessageTimeoutW(window, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut found));
+        if found == 0 {
+            found = GetClassLongPtrW(window, GCLP_HICON);
+        }
+        if found == 0 {
+            return None;
+        }
+        from_handle(HICON(found as *mut _))
+    }
+}
+
+/// The first icon inside a program file.
+fn of_program(path: &str) -> Option<Icon> {
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW, HICON};
+    let mut name = [0u16; 260];
+    let wide: Vec<u16> = path.encode_utf16().collect();
+    name.get_mut(..wide.len()).filter(|_| wide.len() < 260)?.copy_from_slice(&wide);
+    let mut found = [HICON::default()];
+    unsafe {
+        let side = SIZE_PX as i32;
+        let count = PrivateExtractIconsW(&name, 0, side, side, Some(&mut found), None, 0);
+        if count == 0 || count == u32::MAX || found[0].is_invalid() {
+            return None;
+        }
+        let icon = from_handle(found[0]);
+        let _ = DestroyIcon(found[0]);
+        icon
+    }
+}
+
+unsafe fn from_handle(handle: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Icon> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+    let mut info = ICONINFO::default();
+    GetIconInfo(handle, &mut info).ok()?;
+    let pixels = read_bitmap(info.hbmColor);
+    let _ = DeleteObject(info.hbmColor);
+    let _ = DeleteObject(info.hbmMask);
+    let (w, h, mut px) = pixels?;
+    // These come without being multiplied by alpha.
+    for p in px.chunks_exact_mut(4) {
+        for c in 0..3 {
+            p[c] = (p[c] as u16 * p[3] as u16 / 255) as u8;
+        }
+    }
+    Some(fit(&px, w, h))
 }
 
 /// Pixels of a bitmap, top row first.
