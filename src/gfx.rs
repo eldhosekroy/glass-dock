@@ -340,6 +340,16 @@ impl Gfx {
         }
     }
 
+    /// Makes what lies behind the glass ready. `at` is its place on the surface.
+    pub fn backdrop(&self, strip: &crate::wallpaper::Strip, at: (f32, f32)) -> Result<Backdrop> {
+        Ok(Backdrop {
+            clean: self.picture(strip.area.w as u32, strip.area.h as u32, &strip.clean, false)?,
+            soft: self.picture(strip.soft_size.0, strip.soft_size.1, &strip.soft, false)?,
+            at,
+            step: 1.0,
+        })
+    }
+
     /// Makes a picture with Direct2D.
     pub fn paint(&self, w: u32, h: u32, scales: bool, draw: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<Picture> {
         unsafe {
@@ -366,18 +376,28 @@ impl Gfx {
         }
     }
 
-    fn layout(&self, text: &str, font: Font, max: f32) -> Result<(IDWriteTextLayout, u32, u32)> {
+    fn layout(&self, text: &str, font: Font, max: f32, lines: u32) -> Result<(IDWriteTextLayout, u32, u32)> {
         unsafe {
             let family: PCWSTR = if font.symbols { w!("Segoe Fluent Icons") } else { w!("Segoe UI Variable Text") };
             let format = self.dwrite.CreateTextFormat(
                 family, None, DWRITE_FONT_WEIGHT(font.weight), DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL, font.size, w!(""),
             )?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetWordWrapping(if lines > 1 { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
             let dots = self.dwrite.CreateEllipsisTrimmingSign(&format)?;
             let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
             format.SetTrimming(&trim, &dots)?;
-            let layout = self.dwrite.CreateTextLayout(HSTRING::from(text).as_wide(), &format, max, 1000.0)?;
+            let mut text = text.to_string();
+            let mut layout = self.dwrite.CreateTextLayout(HSTRING::from(&text).as_wide(), &format, max, 4000.0)?;
+            // Too many lines: end with dots where the last one that fits ends.
+            let mut rows = vec![DWRITE_LINE_METRICS::default(); 64];
+            let mut count = 0;
+            if lines > 1 && layout.GetLineMetrics(Some(&mut rows), &mut count).is_ok() && count > lines {
+                let end: u32 = rows[..lines as usize].iter().map(|r| r.length).sum();
+                let wide: Vec<u16> = text.encode_utf16().take(end.saturating_sub(3) as usize).collect();
+                text = format!("{}…", String::from_utf16_lossy(&wide).trim_end());
+                layout = self.dwrite.CreateTextLayout(HSTRING::from(&text).as_wide(), &format, max, 4000.0)?;
+            }
             let mut size = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut size)?;
             let (w, h) = (size.width.min(max).ceil() as u32 + 2, size.height.ceil() as u32);
@@ -388,7 +408,12 @@ impl Gfx {
     /// White text on nothing, cut off with dots beyond `max` pixels. The colour is
     /// chosen when it is drawn.
     pub fn text(&self, text: &str, font: Font, max: f32) -> Result<Picture> {
-        let (layout, w, h) = self.layout(text, font, max)?;
+        self.lines(text, font, max, 1)
+    }
+
+    /// The same with up to this many lines.
+    pub fn lines(&self, text: &str, font: Font, max: f32, lines: u32) -> Result<Picture> {
+        let (layout, w, h) = self.layout(text, font, max, lines)?;
         self.paint(w, h, false, |d| unsafe {
             let brush = d.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
             d.DrawTextLayout(D2D_POINT_2F { x: 1.0, y: 0.0 }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -441,7 +466,7 @@ impl Gfx {
             self.ctx.RSSetViewports(Some(&[port]));
             self.ctx.ClearRenderTargetView(&target.rtv, &[0.0; 4]);
         }
-        Frame { gfx: self, unit, lift: 0.0, view: [2.0 / target.w as f32, 2.0 / target.h as f32, unit, 0.0] }
+        Frame { gfx: self, unit, lift: 0.0, slide: 0.0, zoom: 1.0, about: (0.0, 0.0), fade: 1.0, view: [2.0 / target.w as f32, 2.0 / target.h as f32, unit, 0.0] }
     }
 }
 
@@ -453,12 +478,18 @@ impl Surface {
     /// Shows what was drawn, at the screen's next refresh. `false` if the graphics
     /// device is gone, for example after a driver update.
     pub fn present(&self) -> bool {
-        let result = unsafe { self.swap.Present(1, DXGI_PRESENT(0)) };
+        self.present_after(1)
+    }
+
+    /// 0 = without waiting, for a window that is shown together with another.
+    pub fn present_after(&self, refreshes: u32) -> bool {
+        let result = unsafe { self.swap.Present(refreshes, DXGI_PRESENT(0)) };
         result != DXGI_ERROR_DEVICE_REMOVED && result != DXGI_ERROR_DEVICE_RESET
     }
 }
 
-/// The wallpaper behind the dock, ready for the glass.
+/// The wallpaper or a photograph of the screen, ready for the glass.
+#[derive(Clone)]
 pub struct Backdrop {
     pub clean: Picture,
     pub soft: Picture,
@@ -485,11 +516,13 @@ pub struct SpriteLook {
     pub color: Color,
     pub bright: f32,
     pub shadow: f32,
+    /// Rounds the corners off.
+    pub radius: f32,
 }
 
 impl Default for SpriteLook {
     fn default() -> SpriteLook {
-        SpriteLook { opacity: 1.0, color: WHITE, bright: 1.0, shadow: 0.0 }
+        SpriteLook { opacity: 1.0, color: WHITE, bright: 1.0, shadow: 0.0, radius: 0.0 }
     }
 }
 
@@ -497,12 +530,28 @@ impl Default for SpriteLook {
 pub struct Frame<'a> {
     gfx: &'a Gfx,
     pub unit: f32,
-    /// Everything is drawn this much lower.
+    /// Everything is drawn this much lower, and further to the right.
     pub lift: f32,
+    pub slide: f32,
+    /// Everything is drawn larger or smaller around this point.
+    pub zoom: f32,
+    pub about: (f32, f32),
+    /// How visible everything is.
+    pub fade: f32,
     view: [f32; 4],
 }
 
 impl Frame<'_> {
+    fn put(&self, on: Rect) -> Rect {
+        let moved = on.moved(self.slide, self.lift);
+        if self.zoom == 1.0 {
+            return moved; // exactly, so that text stays sharp
+        }
+        let (x, y) = (self.about.0 + self.slide, self.about.1 + self.lift);
+        let z = |v: f32, a: f32| a + (v - a) * self.zoom;
+        Rect { l: z(moved.l, x), t: z(moved.t, y), r: z(moved.r, x), b: z(moved.b, y) }
+    }
+
     fn draw(&self, vertex: &ID3D11VertexShader, count: u32, pixel: &ID3D11PixelShader, pictures: [Option<&Picture>; 2], mut quad: Quad) {
         quad.view = self.view;
         let ctx = &self.gfx.ctx;
@@ -521,13 +570,13 @@ impl Frame<'_> {
     }
 
     pub fn glass(&self, on: Rect, look: &GlassLook, back: &Backdrop) {
-        let on = on.moved(0.0, self.lift);
+        let on = self.put(on);
         let around = on.grow(30.0 * self.unit);
         let quad = Quad {
             rect: [around.l, around.t, around.w(), around.h()],
             color: look.tint,
             shape: on.shape(),
-            a: [look.radius, look.opacity, look.rim, look.shadow],
+            a: [look.radius * self.zoom, look.opacity * self.fade, look.rim, look.shadow],
             b: [look.glow.0, look.glow.1, look.glow.2, 0.0],
             scene: [back.at.0, back.at.1, 1.0 / (back.clean.w * back.step), 1.0 / (back.clean.h * back.step)],
             ..Default::default()
@@ -536,7 +585,7 @@ impl Frame<'_> {
     }
 
     pub fn sprite(&self, on: Rect, picture: &Picture, look: &SpriteLook) {
-        let on = on.moved(0.0, self.lift);
+        let on = self.put(on);
         // Room for the shadow, which reaches past the picture.
         let pad = if look.shadow > 0.0 { 0.12 } else { 0.0 };
         let around = on.grow(on.w() * pad);
@@ -545,8 +594,9 @@ impl Frame<'_> {
             rect: [around.l, around.t, around.w(), around.h()],
             uv: [-pad, -pad * on.w() / on.h(), 1.0 + pad, 1.0 + pad * on.w() / on.h()],
             color: look.color,
-            a: [look.opacity, look.bright, look.shadow, blur],
-            b: [if on.w() == picture.w { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0],
+            shape: on.shape(),
+            a: [look.opacity * self.fade, look.bright, look.shadow, blur],
+            b: [if on.w() == picture.w { 0.0 } else { 1.0 }, look.radius * self.zoom, 0.0, 0.0],
             ..Default::default()
         };
         self.draw(&self.gfx.quad, 4, &self.gfx.sprite, [Some(picture), None], quad);
@@ -559,13 +609,13 @@ impl Frame<'_> {
     }
 
     pub fn plain(&self, on: Rect, radius: f32, color: Color, rim: f32) {
-        let on = on.moved(0.0, self.lift);
+        let on = self.put(on);
         let around = on.grow(1.0);
         let quad = Quad {
             rect: [around.l, around.t, around.w(), around.h()],
             color,
             shape: on.shape(),
-            a: [radius.min(on.w() / 2.0).min(on.h() / 2.0), 1.0, rim, 0.0],
+            a: [(radius * self.zoom).min(on.w() / 2.0).min(on.h() / 2.0), self.fade, rim, 0.0],
             ..Default::default()
         };
         self.draw(&self.gfx.quad, 4, &self.gfx.plain, [None, None], quad);

@@ -1,33 +1,43 @@
-//! Reading and writing the current user's registry.
+//! Reading and writing the current user's registry. What applies to the whole PC
+//! is only ever read.
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::*;
 
 pub fn read_bytes(key: &str, name: &str) -> Option<Vec<u8>> {
-    read(key, name, RRF_RT_REG_BINARY)
+    read(HKEY_CURRENT_USER, key, name, RRF_RT_REG_BINARY)
 }
 
 pub fn read_number(key: &str, name: &str) -> Option<u32> {
-    let data = read(key, name, RRF_RT_REG_DWORD)?;
+    let data = read(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD)?;
     Some(u32::from_le_bytes(data.try_into().ok()?))
 }
 
 pub fn read_text(key: &str, name: &str) -> Option<String> {
-    let data = read(key, name, RRF_RT_REG_SZ)?;
+    text_in(HKEY_CURRENT_USER, key, name)
+}
+
+/// A setting for the whole PC.
+pub fn read_shared_text(key: &str, name: &str) -> Option<String> {
+    text_in(HKEY_LOCAL_MACHINE, key, name)
+}
+
+fn text_in(root: HKEY, key: &str, name: &str) -> Option<String> {
+    let data = read(root, key, name, RRF_RT_REG_SZ)?;
     let text: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
     Some(String::from_utf16_lossy(&text))
 }
 
-fn read(key: &str, name: &str, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
+fn read(root: HKEY, key: &str, name: &str, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
     let (key, name) = (HSTRING::from(key), HSTRING::from(name));
     unsafe {
         let mut size = 0u32;
-        if RegGetValueW(HKEY_CURRENT_USER, &key, &name, kind, None, None, Some(&mut size)) != ERROR_SUCCESS {
+        if RegGetValueW(root, &key, &name, kind, None, None, Some(&mut size)) != ERROR_SUCCESS {
             return None;
         }
         let mut data = vec![0u8; size as usize];
-        let found = RegGetValueW(HKEY_CURRENT_USER, &key, &name, kind, None, Some(data.as_mut_ptr() as _), Some(&mut size));
+        let found = RegGetValueW(root, &key, &name, kind, None, Some(data.as_mut_ptr() as _), Some(&mut size));
         data.truncate(size as usize);
         (found == ERROR_SUCCESS).then_some(data)
     }

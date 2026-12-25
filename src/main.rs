@@ -9,7 +9,6 @@
 #![windows_subsystem = "windows"]
 
 use glass_dock::dock::{Dock, Handles};
-use glass_dock::panel;
 use glass_dock::settings::Settings;
 use glass_dock::taskbar::{self, HUB_CLASS};
 use glass_dock::wallpaper::themes_folder;
@@ -36,6 +35,8 @@ thread_local! {
     /// Messages whose numbers Windows chooses: about open windows, and that
     /// Explorer has started again.
     static SHELL: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    /// How the window in front lay on the screen last time.
+    static POSTURE: Cell<(isize, (bool, bool, bool))> = const { Cell::new((0, (false, false, false))) };
     /// The cursor is on the dock, on the panel.
     static INSIDE: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
 }
@@ -84,7 +85,7 @@ fn start_again() {
 /// device is gone.
 unsafe fn run(again: bool) -> Result<bool> {
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    let one = CreateMutexW(None, false, w!("GlassDockRuns"))?;
+    let one = CreateMutexW(None, false, if glass_dock::TRIAL { w!("GlassDockTrialRuns") } else { w!("GlassDockRuns") })?;
     let patience = if again { 4000 } else { 0 };
     if !matches!(WaitForSingleObject(one, patience), WAIT_OBJECT_0 | WAIT_ABANDONED) {
         return Ok(false); // it is already running
@@ -102,6 +103,7 @@ unsafe fn run(again: bool) -> Result<bool> {
     dock.fetch_all();
     let _hooks = watch_windows(hub);
     let mut tray_hook = watch_taskbar();
+    let mut front_hook = watch_moves(GetForegroundWindow());
 
     let folder = HSTRING::from(themes_folder().as_os_str());
     let wallpaper = FindFirstChangeNotificationW(&folder, false, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME).ok();
@@ -118,8 +120,10 @@ unsafe fn run(again: bool) -> Result<bool> {
             DispatchMessageW(&message);
         }
         while let Ok(event) = events.try_recv() {
-            if matches!(event, Event::Explorer) {
-                tray_hook = watch_taskbar();
+            match event {
+                Event::Explorer => tray_hook = watch_taskbar(),
+                Event::Front(window) => front_hook = watch_moves(HWND(window as _)).or(front_hook),
+                _ => {}
             }
             dock.handle(event);
         }
@@ -163,7 +167,7 @@ unsafe fn run(again: bool) -> Result<bool> {
             }
             _ => {}
         }
-        let _ = &tray_hook;
+        let _ = (&tray_hook, &front_hook);
     }
 }
 
@@ -202,7 +206,6 @@ unsafe fn create_windows() -> Result<Handles> {
         touch: create(w!("GlassDockTouch"), w!("Glass Dock"), quiet)?,
         panel: create(w!("GlassDockPanel"), w!("Glass Dock"), quiet)?,
     };
-    panel::dress(handles.panel);
     Ok(handles)
 }
 
@@ -216,9 +219,10 @@ unsafe fn watch_windows(hub: HWND) -> [HWINEVENTHOOK; 2] {
     [hook(EVENT_SYSTEM_FOREGROUND), hidden]
 }
 
-struct TrayHook(HWINEVENTHOOK);
+/// Stops listening when it is dropped.
+struct Hook(HWINEVENTHOOK);
 
-impl Drop for TrayHook {
+impl Drop for Hook {
     fn drop(&mut self) {
         unsafe {
             let _ = UnhookWinEvent(self.0);
@@ -227,11 +231,23 @@ impl Drop for TrayHook {
 }
 
 /// Notices when Explorer shows the taskbar again.
-unsafe fn watch_taskbar() -> Option<TrayHook> {
+unsafe fn watch_taskbar() -> Option<Hook> {
     let window = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
     let mut pid = 0;
     let thread = GetWindowThreadProcessId(window, Some(&mut pid));
-    Some(TrayHook(SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_window_event), pid, thread, WINEVENT_OUTOFCONTEXT)))
+    Some(Hook(SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_window_event), pid, thread, WINEVENT_OUTOFCONTEXT)))
+}
+
+/// Notices when the window in front is maximised, snapped or made full screen.
+/// Windows reports every step of every movement, so only this one is watched.
+unsafe fn watch_moves(window: HWND) -> Option<Hook> {
+    let mut pid = 0;
+    let thread = GetWindowThreadProcessId(window, Some(&mut pid));
+    if thread == 0 || pid == GetCurrentProcessId() {
+        return None;
+    }
+    let event = EVENT_OBJECT_LOCATIONCHANGE;
+    Some(Hook(SetWinEventHook(event, event, None, Some(on_window_event), pid, thread, WINEVENT_OUTOFCONTEXT)))
 }
 
 unsafe extern "system" fn on_window_event(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
@@ -242,6 +258,12 @@ unsafe extern "system" fn on_window_event(_: HWINEVENTHOOK, event: u32, window: 
         EVENT_SYSTEM_FOREGROUND => push(Event::Front(window.0 as isize)),
         EVENT_OBJECT_SHOW if taskbar::is_taskbar(window) => push(Event::TaskbarShown),
         EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED => push(Event::Windows),
+        EVENT_OBJECT_LOCATIONCHANGE if window == GetForegroundWindow() => {
+            let now = (window.0 as isize, taskbar::posture(window, GetSystemMetrics(SM_CYSCREEN)));
+            if POSTURE.replace(now) != now {
+                push(Event::Cover);
+            }
+        }
         _ => {}
     }
 }
@@ -261,6 +283,7 @@ unsafe extern "system" fn hub_proc(window: HWND, message: u32, w: WPARAM, l: LPA
         WM_CLOSE => push(Event::Quit),
         WM_DISPLAYCHANGE | WM_DPICHANGED => push(Event::Screen),
         WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER.0 as usize => push(Event::Wallpaper),
+        WM_SETTINGCHANGE if l.0 != 0 && PCWSTR(l.0 as *const u16).as_wide() == w!("ImmersiveColorSet").as_wide() => push(Event::Theme),
         WM_POWERBROADCAST => {
             match w.0 {
                 BATTERY_CHANGED => push(Event::Battery),
@@ -272,7 +295,7 @@ unsafe extern "system" fn hub_proc(window: HWND, message: u32, w: WPARAM, l: LPA
         WM_TIMECHANGE => push(Event::TimeChanged),
         // Signing out or shutting down: there may be no time for anything else.
         WM_ENDSESSION if w.0 != 0 => taskbar::restore(),
-        Dock::WM_SPACE if w.0 == FULL_SCREEN => push(Event::FullScreen),
+        Dock::WM_SPACE if w.0 == FULL_SCREEN => push(Event::Cover),
         m if m == shell && shell != 0 => match w.0 as u32 {
             HSHELL_WINDOWACTIVATED | 0x8004 => push(Event::Front(l.0)),
             0x8006 => push(Event::Attention(l.0)),

@@ -1,13 +1,23 @@
 pub mod apps;
+pub mod calendar;
 pub mod dock;
 pub mod genie;
 pub mod gfx;
 pub mod icons;
 pub mod motion;
+pub mod notes;
+pub mod pages;
 pub mod panel;
 pub mod registry;
+pub mod scene;
 pub mod settings;
 pub mod status;
+pub mod system;
 pub mod taskbar;
+pub mod ui;
 pub mod wallpaper;
 pub mod work;
+
+/// A debug build has its own names and settings, so it can be tried out beside
+/// the real dock.
+pub const TRIAL: bool = cfg!(debug_assertions);

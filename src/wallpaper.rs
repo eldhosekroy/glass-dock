@@ -27,7 +27,8 @@ impl From<RECT> for Area {
     }
 }
 
-/// The wallpaper behind the dock. Pixels are B, G, R, 255.
+/// What lies behind the glass. Pixels are B, G, R, 255.
+#[derive(Clone)]
 pub struct Strip {
     pub area: Area,
     pub clean: Vec<u8>,
@@ -38,6 +39,25 @@ pub struct Strip {
     pub light: f32,
     /// Changes whenever the wallpaper or how it is shown changes.
     pub signature: u64,
+}
+
+impl Strip {
+    /// How bright it is between two places on the screen, 0..1.
+    pub fn light_at(&self, l: f32, t: f32, r: f32, b: f32) -> f32 {
+        let (w, h) = (self.soft_size.0 as usize, self.soft_size.1 as usize);
+        let to = |v: f32, start: i32, n: usize| (((v - start as f32) / 2.0).max(0.0) as usize).min(n - 1);
+        let (l, r) = (to(l, self.area.x, w), to(r, self.area.x, w));
+        let (t, b) = (to(t, self.area.y, h), to(b, self.area.y, h));
+        let (mut sum, mut n) = (0.0, 0.0);
+        for y in (t..=b).step_by(3) {
+            for x in (l..=r).step_by(5) {
+                let p = &self.soft[(y * w + x) * 4..];
+                sum += 0.0722 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.2126 * p[2] as f32;
+                n += 255.0;
+            }
+        }
+        if n > 0.0 { sum / n } else { 0.0 }
+    }
 }
 
 pub enum Loaded {
@@ -113,18 +133,19 @@ pub fn load(want: &Wanted, known: u64, wait: bool) -> Loaded {
     if wait && !drawn {
         return Loaded::NotReady;
     }
-    Loaded::New(finish(px, want, signature))
+    Loaded::New(soften(px, want.strip, want.blur, signature))
 }
 
 /// Uses a given picture as if it were the wallpaper (for the preview).
 pub fn from_file(path: &str, want: &Wanted) -> Result<Strip> {
     let mut px = vec![0u8; (want.strip.w * want.strip.h * 4) as usize];
     draw_picture(&mut px, want, path, Fit::Fill)?;
-    Ok(finish(px, want, 1))
+    Ok(soften(px, want.strip, want.blur, 1))
 }
 
-fn finish(clean: Vec<u8>, want: &Wanted, signature: u64) -> Strip {
-    let (w, h) = (want.strip.w as usize, want.strip.h as usize);
+/// Adds the blurred copy. `blur` is in pixels.
+pub fn soften(clean: Vec<u8>, area: Area, blur: f32, signature: u64) -> Strip {
+    let (w, h) = (area.w as usize, area.h as usize);
     let (sw, sh) = ((w / 2).max(1), (h / 2).max(1));
     // 8.8 fixed point, so that repeated blurring does not lose shades.
     let mut half = vec![[0u16; 3]; sw * sh];
@@ -141,7 +162,7 @@ fn finish(clean: Vec<u8>, want: &Wanted, signature: u64) -> Strip {
     let light = (0.0722 * sum[0] + 0.7152 * sum[1] + 0.2126 * sum[2]) / n;
 
     // Three box blurs in a row look the same as one Gaussian blur.
-    let sigma = want.blur / 2.0;
+    let sigma = blur / 2.0;
     let radius = (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0).round() as usize;
     let mut line = vec![[0u16; 3]; sw.max(sh)];
     if radius > 0 {
@@ -155,7 +176,7 @@ fn finish(clean: Vec<u8>, want: &Wanted, signature: u64) -> Strip {
         }
     }
     let soft = half.iter().flat_map(|p| [(p[0] >> 8) as u8, (p[1] >> 8) as u8, (p[2] >> 8) as u8, 255]).collect();
-    Strip { area: want.strip, clean, soft, soft_size: (sw as u32, sh as u32), light: light as f32, signature }
+    Strip { area, clean, soft, soft_size: (sw as u32, sh as u32), light: light as f32, signature }
 }
 
 fn box_blur(px: &mut [[u16; 3]], start: usize, step: usize, n: usize, r: usize, line: &mut [[u16; 3]]) {
@@ -384,9 +405,8 @@ mod tests {
     #[test]
     fn a_flat_wallpaper_stays_flat() {
         let strip = Area { x: 0, y: 1100, w: 192, h: 100 };
-        let want = Wanted { monitor: MON, desktop: MON, strip, blur: 12.0 };
         let px = [40u8, 80, 160, 255].repeat(192 * 100);
-        let s = finish(px, &want, 0);
+        let s = soften(px, strip, 12.0, 0);
         assert_eq!(s.soft_size, (96, 50));
         assert!(s.soft.chunks_exact(4).all(|p| p == [40, 80, 160, 255]));
         let light = (0.0722 * 40.0 + 0.7152 * 80.0 + 0.2126 * 160.0) / 255.0;

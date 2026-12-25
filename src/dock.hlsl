@@ -36,21 +36,25 @@ Out quad(uint i : SV_VertexID) {
 
 // ---------------------------------------------------------------------------
 // Rounded boxes. Corners use a power a little above 2, so they flow into the
-// sides instead of starting suddenly.
+// sides instead of starting suddenly. Boxes that are round all the way are real
+// circles.
 
-static const float ROUND = 2.5;
+float power(float2 half_size, float r) {
+    return lerp(2.5, 2.0, saturate((r / min(half_size.x, half_size.y) - 0.8) * 5));
+}
 
 float box(float2 p, float2 half_size, float r) {
     float2 q = abs(p) - half_size + r;
     float2 m = max(q, 0);
-    float corner = pow(pow(m.x, ROUND) + pow(m.y, ROUND), 1 / ROUND);
+    float k = power(half_size, r);
+    float corner = pow(pow(m.x, k) + pow(m.y, k), 1 / k);
     return corner + min(max(q.x, q.y), 0) - r;
 }
 
 // Points straight out of the box.
 float2 outward(float2 p, float2 half_size, float r) {
     float2 q = abs(p) - half_size + r;
-    float2 m = q.x > 0 && q.y > 0 ? pow(q, ROUND - 1) : (q.x > q.y ? float2(1, 0) : float2(0, 1));
+    float2 m = q.x > 0 && q.y > 0 ? pow(q, power(half_size, r) - 1) : (q.x > q.y ? float2(1, 0) : float2(0, 1));
     return normalize(m) * float2(p.x < 0 ? -1 : 1, p.y < 0 ? -1 : 1);
 }
 
@@ -112,7 +116,7 @@ float4 glass(Out i) : SV_Target {
 
 // ---------------------------------------------------------------------------
 // A picture. color tints it. a = opacity, brightness, shadow, blur of the shadow
-// b.x = 1 if it is drawn smaller or larger than it is
+// b.x = 1 if it is drawn smaller or larger than it is, b.y = corner radius
 
 float4 sprite(Out i) : SV_Target {
     // Four samples inside each pixel: sharp, but edges stay smooth in motion.
@@ -124,6 +128,7 @@ float4 sprite(Out i) : SV_Target {
     t *= 0.25;
     t.rgb *= a.y;
     t *= float4(color.rgb * color.a, color.a);
+    if (b.y > 0) t *= saturate(0.5 - box(i.at.xy - shape.xy, shape.zw, b.y));
     if (a.z > 0) {
         float s = pic.SampleLevel(clear, i.uv - float2(0, 0.035), a.w).a * a.z;
         t.a += s * (1 - t.a);

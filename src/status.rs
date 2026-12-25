@@ -48,6 +48,33 @@ pub fn full_date() -> String {
     date_text(&unsafe { GetLocalTime() }, "dddd d MMMM yyyy")
 }
 
+/// A day, for the calendar.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Day {
+    pub year: i32,
+    pub month: i32,
+    pub day: i32,
+}
+
+pub fn today() -> Day {
+    let now = unsafe { GetLocalTime() };
+    Day { year: now.wYear as i32, month: now.wMonth as i32, day: now.wDay as i32 }
+}
+
+/// A day in the user's language, for example with "dddd" = Friday.
+pub fn format_day(day: Day, format: &str) -> String {
+    let time = SYSTEMTIME { wYear: day.year as u16, wMonth: day.month as u16, wDay: day.day as u16, ..Default::default() };
+    date_text(&time, format)
+}
+
+/// The day weeks start with in the user's region, 0 = Monday.
+pub fn first_weekday() -> usize {
+    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK};
+    let mut buf = [0u16; 8];
+    let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_IFIRSTDAYOFWEEK, Some(&mut buf)) };
+    if n < 2 { 0 } else { (buf[0].saturating_sub(48) as usize).min(6) }
+}
+
 fn time_text(now: &SYSTEMTIME) -> String {
     let mut buf = [0u16; 64];
     let n = unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(now), PCWSTR::null(), Some(&mut buf)) };
@@ -168,6 +195,14 @@ impl Sound {
                     let _ = volume.SetMute(false, std::ptr::null());
                 }
             }
+        }
+    }
+
+    pub fn set(&self, level: f32) {
+        let Some((volume, _)) = &self.volume else { return };
+        unsafe {
+            let _ = volume.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
+            let _ = volume.SetMute(level < 0.005, std::ptr::null());
         }
     }
 

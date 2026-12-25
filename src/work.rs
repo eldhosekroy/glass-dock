@@ -2,11 +2,13 @@
 //! waits for them.
 
 use crate::icons::Icon;
+use crate::notes::Note;
 use crate::status::{Net, Volume};
-use crate::wallpaper::Loaded;
+use crate::system::{Media, Networks, Radios};
+use crate::wallpaper::{Loaded, Strip};
 use std::sync::mpsc::Sender;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 /// Wakes the main window, which then looks at the events.
@@ -53,8 +55,19 @@ pub enum Event {
     Explorer,
     /// The Windows taskbar came back by itself.
     TaskbarShown,
-    /// An app went to, or came back from, full screen.
-    FullScreen,
+    /// A window may cover the dock now, or no longer.
+    Cover,
+    /// Windows switched between dark and light.
+    Theme,
+    /// The photograph for the panel with this number.
+    Photo(u32, Strip),
+    Radios(Radios, String),
+    Networks(Networks),
+    Brightness(Option<u8>),
+    /// A change of the brightness is done.
+    BrightnessSet,
+    Media(Option<Media>),
+    Notes(Option<Vec<Note>>),
     Battery,
     TimeChanged,
     Net(Net),
@@ -88,8 +101,17 @@ impl Post {
 
 /// Runs something on a thread of its own, which ends right after.
 pub fn beside(job: impl FnOnce() + Send + 'static) {
+    run(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE, job);
+}
+
+/// The same for Windows' newer interfaces, where one waits for answers.
+pub fn beside_waiting(job: impl FnOnce() + Send + 'static) {
+    run(COINIT_MULTITHREADED, job);
+}
+
+fn run(kind: COINIT, job: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || unsafe {
-        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let com = CoInitializeEx(None, kind);
         job();
         if com.is_ok() {
             CoUninitialize();

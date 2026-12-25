@@ -5,7 +5,7 @@ use crate::registry::*;
 use crate::taskbar::KEY;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_NAME: &str = "GlassDock";
+const RUN_NAME: &str = if crate::TRIAL { "GlassDockTrial" } else { "GlassDock" };
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -13,7 +13,10 @@ pub struct Settings {
     pub size: usize,
     /// How much icons grow under the cursor. 0 = not at all.
     pub magnify: usize,
-    pub auto_hide: bool,
+    /// When the dock hides: 0 = never, 1 = while a window fills the screen, 2 = always.
+    pub hide: usize,
+    /// Puts icons on rounded tiles, like on a Mac.
+    pub tiles: bool,
     /// Hide the Windows taskbar while the dock runs.
     pub replace: bool,
     /// Pour windows into the dock when they are minimised from it.
@@ -29,8 +32,10 @@ impl Settings {
         Settings {
             size: choice("Size", 1),
             magnify: choice("Magnify", 2),
-            auto_hide: on("AutoHide", false),
-            replace: on("ReplaceTaskbar", true),
+            // "AutoHide" is how version 0.1 stored it.
+            hide: if on("AutoHide", false) && read_number(KEY, "Hide").is_none() { 2 } else { choice("Hide", 1) },
+            tiles: on("Tiles", true),
+            replace: on("ReplaceTaskbar", !crate::TRIAL),
             genie: on("Genie", true),
             pins: read_text(KEY, "Pins").map_or_else(apps::taskbar_pins, |t| apps::read_pins(&t)),
         }
@@ -39,7 +44,8 @@ impl Settings {
     pub fn save(&self) {
         write_number(KEY, "Size", self.size as u32);
         write_number(KEY, "Magnify", self.magnify as u32);
-        write_number(KEY, "AutoHide", self.auto_hide as u32);
+        write_number(KEY, "Hide", self.hide as u32);
+        write_number(KEY, "Tiles", self.tiles as u32);
         write_number(KEY, "ReplaceTaskbar", self.replace as u32);
         write_number(KEY, "Genie", self.genie as u32);
         write_text(KEY, "Pins", &apps::save_pins(&self.pins));

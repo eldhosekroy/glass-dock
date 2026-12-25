@@ -169,6 +169,74 @@ fn fit(px: &[u8], w: usize, h: usize) -> Icon {
     Icon { size: side as u32, px: out }
 }
 
+/// Puts an icon on a rounded tile, like on a Mac. An icon that already is such a
+/// tile only gets the same corners as the others.
+pub fn tile(icon: &Icon) -> Icon {
+    const S: usize = SIZE_PX;
+    const HALF: f32 = 124.0;
+    // How much of a pixel lies inside the tile. The same shape as in dock.hlsl.
+    let inside = |x: f32, y: f32| {
+        let q = |v: f32| ((v - S as f32 / 2.0).abs() - HALF + 58.0).max(0.0);
+        let d = (q(x).powf(2.5) + q(y).powf(2.5)).powf(0.4) - 58.0;
+        (0.5 - d).clamp(0.0, 1.0)
+    };
+    let from = icon.size as f32;
+    let look = |x: f32, y: f32| -> [f32; 4] {
+        // Between the nearest four pixels.
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (l, t) = (x.floor(), y.floor());
+        let mut sum = [0.0; 4];
+        for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let (px, py) = (l + dx, t + dy);
+            let k = (1.0 - (x - px).abs()) * (1.0 - (y - py).abs());
+            if px >= 0.0 && py >= 0.0 && px < from && py < from {
+                let p = &icon.px[(py as usize * icon.size as usize + px as usize) * 4..][..4];
+                (0..4).for_each(|c| sum[c] += p[c] as f32 * k);
+            }
+        }
+        sum
+    };
+    let place = |i: usize| ((i % S) as f32 + 0.5, (i / S) as f32 + 0.5);
+    let whole = from / (2.0 * HALF);
+    let shrink = |v: f32, scale: f32| from / 2.0 + (v - S as f32 / 2.0) * scale;
+
+    // Does it fill the tile by itself? Is it so bright that it needs a dark one?
+    let (mut filled, mut all, mut bright, mut seen) = (0.0, 0.0f32, 0.0, 0.0f32);
+    for i in (0..S * S).step_by(7) {
+        let (x, y) = place(i);
+        let p = look(shrink(x, whole), shrink(y, whole));
+        if inside(x, y) > 0.9 {
+            all += 1.0;
+            filled += (p[3] > 230.0) as u32 as f32;
+        }
+        if p[3] > 200.0 {
+            seen += 1.0;
+            bright += (p[0].min(p[1]).min(p[2]) > 205.0) as u32 as f32;
+        }
+    }
+    let full = filled / all.max(1.0) > 0.93;
+    let dark = bright / seen.max(1.0) > 0.42;
+    let (top, bottom) = if dark { ([88.0, 74.0, 66.0], [44.0, 35.0, 30.0]) } else { ([255.0, 255.0, 255.0], [240.0, 233.0, 230.0]) };
+
+    let mut px = vec![0u8; S * S * 4];
+    for (i, out) in px.chunks_exact_mut(4).enumerate() {
+        let (x, y) = place(i);
+        let cover = inside(x, y);
+        if cover == 0.0 {
+            continue;
+        }
+        let scale = if full { whole } else { whole / 0.74 };
+        let p = look(shrink(x, scale), shrink(y, scale));
+        let down = y / S as f32;
+        for c in 0..3 {
+            let behind = if full { 0.0 } else { top[c] + (bottom[c] - top[c]) * down };
+            out[c] = ((p[c] + behind * (1.0 - p[3] / 255.0)) * cover + 0.5) as u8;
+        }
+        out[3] = (if full { p[3] } else { 255.0 } * cover + 0.5) as u8;
+    }
+    Icon { size: S as u32, px }
+}
+
 /// The name of anything Explorer can show.
 pub fn name_of(path: &str) -> Result<String> {
     use windows::Win32::UI::Shell::{IShellItem, SIGDN_NORMALDISPLAY};
@@ -206,6 +274,29 @@ mod tests {
         assert_eq!(icon.size, 22);
         let at = |x: usize, y: usize| icon.px[(y * 22 + x) * 4 + 3];
         assert_eq!((at(0, 0), at(1, 1), at(20, 20), at(21, 21)), (0, 255, 255, 0));
+    }
+
+    #[test]
+    fn tiles_have_one_shape_and_a_fitting_colour() {
+        let plain = |color: [u8; 4]| Icon { size: 256, px: color.repeat(256 * 256) };
+        let at = |i: &Icon, x: usize, y: usize| -> [u8; 4] { i.px[(y * 256 + x) * 4..][..4].try_into().unwrap() };
+        // A full icon stays as it is, except for its corners.
+        let full = tile(&plain([40, 90, 200, 255]));
+        assert_eq!((at(&full, 128, 128), at(&full, 128, 8), at(&full, 6, 6)[3]), ([40, 90, 200, 255], [40, 90, 200, 255], 0));
+        // Others lie on a tile: a light one, or a dark one if they are bright.
+        let dot = |color: [u8; 3]| {
+            let mut i = plain([0; 4]);
+            for (n, p) in i.px.chunks_exact_mut(4).enumerate() {
+                let (x, y) = ((n % 256) as i32 - 128, (n / 256) as i32 - 128);
+                if x * x + y * y < 110 * 110 {
+                    p.copy_from_slice(&[color[0], color[1], color[2], 255]);
+                }
+            }
+            tile(&i)
+        };
+        let (blue, white) = (dot([200, 80, 20]), dot([255, 255, 255]));
+        assert_eq!((at(&blue, 128, 128), at(&white, 128, 128)), ([200, 80, 20, 255], [255; 4]));
+        assert!(at(&blue, 128, 10)[0] > 240 && at(&white, 128, 10)[0] < 100);
     }
 
     #[test]

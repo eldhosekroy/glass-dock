@@ -1,261 +1,193 @@
-//! The two things that open above the dock: menus and window previews. Both are
-//! small windows with Windows' own blur behind them, because apps lie below them,
-//! not the wallpaper.
+//! The window that shows a page above the dock. It opens and closes softly, and
+//! its glass bends a photograph of what lies behind it.
 
 use crate::apps;
 use crate::gfx::*;
-use crate::motion::{Spring, SNAPPY};
-use std::ffi::c_void;
-use windows::core::Result;
+use crate::motion::{Spring, FLUID, SNAPPY};
+use crate::ui::*;
+use crate::wallpaper::{Area, Strip};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Action {
-    Nothing,
-    Show(isize),
-    Close(isize),
-    CloseAll(u32),
-    Open(u32),
-    Pin(u32),
-    Unpin(u32),
-    Size(usize),
-    Magnify(usize),
-    AutoHide,
-    Replace,
-    Genie,
-    Startup,
-    Quit,
+pub enum PanelKind {
+    Menu,
+    Previews,
+    Control,
+    Wifi,
+    /// Calendar and notifications, at the right edge of the screen.
+    Column,
 }
 
-pub enum Row {
-    Item(String, Action),
-    Switch(String, bool, Action),
-    /// A name, and what can be chosen. The chosen one is marked.
-    Choice(String, Vec<(&'static str, Action)>, usize),
-    Line,
-}
-
-struct Drawn {
-    area: Rect,
-    /// Text and where it goes, relative to the panel.
-    texts: Vec<(Picture, f32, f32, bool)>,
-    /// Parts that can be pointed at.
-    spots: Vec<(Rect, Action)>,
-    mark: Mark,
-}
-
-enum Mark {
-    None,
-    Line,
-    Switch(bool),
-    Chosen(usize),
-}
-
-struct Preview {
-    thumbnail: isize,
-    card: Rect,
-    close: Rect,
-    window: isize,
-    title: Picture,
-}
-
-enum Content {
-    Menu(Vec<Drawn>),
-    Previews(Vec<Preview>, Picture),
-}
-
-pub struct Panel {
-    pub window: HWND,
-    surface: Surface,
-    content: Content,
-    /// The item it belongs to.
-    pub owner: u32,
-    pub menu: bool,
-    unit: f32,
-    size: (f32, f32),
-    /// Where it lies on the screen when it is fully open.
-    at: (i32, i32),
-    open: Spring,
-    hot: Option<Hot>,
-    drawn: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Hot {
-    Spot(usize, usize),
-    Card(usize),
-    CloseCard(usize),
-}
-
-const INK: Color = [1.0, 1.0, 1.0, 0.95];
-const DIM: Color = [1.0, 1.0, 1.0, 0.62];
-const HOVER: Color = [1.0, 1.0, 1.0, 0.13];
-const ACCENT: Color = [0.04, 0.52, 1.0, 1.0];
-
-/// Room on the screen: left, right, and the line the panel stands on.
+/// Room on the screen. Panels stand on `bottom`, around `center`.
 #[derive(Clone, Copy)]
 pub struct Room {
     pub left: f32,
+    pub top: f32,
     pub right: f32,
     pub bottom: f32,
     pub center: f32,
 }
 
-/// Turns the plain window into a dark, blurred, round one. Done once.
-pub fn dress(window: HWND) {
-    unsafe {
-        let set = |what: DWMWINDOWATTRIBUTE, value: i32| {
-            let _ = DwmSetWindowAttribute(window, what, &value as *const _ as *const c_void, 4);
-        };
-        set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
-        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
-        set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW.0);
-        let all = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        let _ = DwmExtendFrameIntoClientArea(window, &all);
-    }
+/// Around the page, for shadows. In units.
+const MARGIN: f32 = 30.0;
+/// The Control Centre can grow up to this height while it is open.
+const TALL: f32 = 520.0;
+
+pub struct Panel {
+    pub kind: PanelKind,
+    /// The item it belongs to.
+    pub owner: u32,
+    window: HWND,
+    page: Page,
+    unit: f32,
+    theme: Theme,
+    /// The window on the screen, and where the page lies in it.
+    area: Area,
+    origin: (f32, f32),
+    photo: Option<(Strip, Backdrop)>,
+    surface: Option<Surface>,
+    open: Spring,
+    scroll: Spring,
+    hot: Option<usize>,
+    cursor: Option<(i32, i32)>,
+    held: Option<(Slider, Rect)>,
+    links: Vec<(isize, Thumb)>,
+    drawn: bool,
+    fresh: bool,
+    /// The window goes on to the next panel, so it stays.
+    pub hand_over: bool,
 }
 
 impl Panel {
-    pub fn menu(gfx: &Gfx, window: HWND, owner: u32, rows: &[Row], unit: f32, room: Room) -> Result<Panel> {
-        let u = unit;
-        let font = Font { size: 13.0 * u, weight: 400, symbols: false };
-        let texts = rows.iter().map(|row| match row {
-            Row::Item(text, _) | Row::Switch(text, ..) | Row::Choice(text, ..) => gfx.text(text, font, 300.0 * u).map(Some),
-            Row::Line => Ok(None),
-        }).collect::<Result<Vec<_>>>()?;
-        let mut parts: Vec<Vec<Picture>> = Vec::new();
-        for row in rows {
-            parts.push(match row {
-                Row::Choice(_, all, _) => all.iter().map(|(name, _)| gfx.text(name, font, 100.0 * u)).collect::<Result<_>>()?,
-                _ => Vec::new(),
-            });
-        }
-        let segment = |p: &Picture| p.w + 20.0 * u;
-        let widest = texts.iter().zip(&parts).map(|(t, p)| {
-            let extra: f32 = p.iter().map(segment).sum();
-            t.as_ref().map_or(0.0, |t| t.w) + if extra > 0.0 { extra + 24.0 * u } else { 44.0 * u }
-        }).fold(170.0 * u, f32::max);
-        let (inset, width) = (5.0 * u, widest + 34.0 * u);
-        let mut y = inset;
-        let mut drawn = Vec::new();
-        for ((row, text), parts) in rows.iter().zip(texts).zip(parts) {
-            let h = match row {
-                Row::Line => 9.0 * u,
-                _ => 32.0 * u,
+    pub fn new(window: HWND, kind: PanelKind, owner: u32, page: Page, unit: f32, dark: bool, room: Room) -> Panel {
+        let edge = (MARGIN * unit).ceil();
+        let (w, h) = page.size;
+        let (area, origin) = if kind == PanelKind::Column {
+            let area = Area { x: (room.right - w - edge) as i32, y: room.top as i32, w: 0, h: (room.bottom - room.top) as i32 };
+            // Up to the edge of the screen, where it comes from.
+            (Area { w: (room.right + 12.0 * unit) as i32 - area.x, ..area }, (edge, (12.0 * unit).round()))
+        } else {
+            let tall = if matches!(kind, PanelKind::Control | PanelKind::Wifi) { h.max(TALL * unit) } else { h }.min(room.bottom - room.top);
+            let x = (room.center - w / 2.0).min(room.right - w).max(room.left).round();
+            let area = Area {
+                x: (x - edge) as i32,
+                y: (room.bottom - tall - edge).round() as i32,
+                w: (w + 2.0 * edge).ceil() as i32,
+                h: (tall + 2.0 * edge).ceil() as i32,
             };
-            let area = Rect::new(inset, y, width - 2.0 * inset, h);
-            y += h;
-            let mut d = Drawn { area, texts: Vec::new(), spots: Vec::new(), mark: Mark::None };
-            if let Some(text) = text {
-                let dim = matches!(row, Row::Choice(..));
-                let at = area.cy() - text.h / 2.0;
-                d.texts.push((text, area.l + 12.0 * u, at, dim));
-            }
-            match row {
-                Row::Line => d.mark = Mark::Line,
-                Row::Item(_, action) => d.spots.push((area, *action)),
-                Row::Switch(_, on, action) => {
-                    d.mark = Mark::Switch(*on);
-                    d.spots.push((area, *action));
-                }
-                Row::Choice(_, all, chosen) => {
-                    d.mark = Mark::Chosen(*chosen);
-                    let mut x = area.r - 4.0 * u - parts.iter().map(segment).sum::<f32>();
-                    for (part, (_, action)) in parts.into_iter().zip(all) {
-                        let w = segment(&part);
-                        d.spots.push((Rect::new(x, area.t + 3.0 * u, w, h - 6.0 * u), *action));
-                        let at = area.cy() - part.h / 2.0;
-                        d.texts.push((part, x + 10.0 * u, at, false));
-                        x += w;
-                    }
-                }
-            }
-            drawn.push(d);
-        }
-        Panel::open(gfx, window, owner, Content::Menu(drawn), (width, y + inset), unit, room)
-    }
-
-    /// Live pictures of an app's windows.
-    pub fn previews(gfx: &Gfx, window: HWND, owner: u32, windows: &[isize], unit: f32, room: Room) -> Result<Panel> {
-        let (pad, head) = (9.0 * unit, 26.0 * unit);
-        let gap = 4.0 * unit;
-        // Many windows get smaller pictures, so that all of them fit.
-        let n = windows.len().max(1) as f32;
-        let space = (room.right - room.left - 2.0 * pad - gap * (n - 1.0)) / n;
-        let max = ((208.0 * unit).min(space - 2.0 * pad).max(40.0 * unit), 132.0 * unit);
-        let font = Font { size: 12.0 * unit, weight: 400, symbols: false };
-        let (mut cards, mut x) = (Vec::new(), pad / 2.0);
-        for &source in windows {
-            let Ok(thumbnail) = (unsafe { DwmRegisterThumbnail(window, apps::hwnd(source)) }) else { continue };
-            let size = unsafe { DwmQueryThumbnailSourceSize(thumbnail) }.unwrap_or(SIZE { cx: 160, cy: 100 });
-            let (sw, sh) = (size.cx.max(1) as f32, size.cy.max(1) as f32);
-            let scale = (max.0 / sw).min(max.1 / sh).min(1.0);
-            let (w, h) = (sw * scale, sh * scale);
-            let card_w = w.max((110.0 * unit).min(max.0)) + 2.0 * pad;
-            let card = Rect::new(x, pad / 2.0, card_w, head + max.1 + pad);
-            let place = Rect::around(card.cx(), card.t + head + max.1 / 2.0, w, h).snapped();
-            let to = RECT { left: place.l as i32, top: place.t as i32, right: place.r as i32, bottom: place.b as i32 };
-            let show = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-                rcDestination: to,
-                opacity: 255,
-                fVisible: true.into(),
-                ..Default::default()
-            };
-            let _ = unsafe { DwmUpdateThumbnailProperties(thumbnail, &show) };
-            let close = Rect::new(card.r - head, card.t, head, head).grow(-3.0 * unit);
-            let title = gfx.text(&apps::title(source), font, card_w - head - pad)?;
-            cards.push(Preview { thumbnail, card, close, window: source, title });
-            x += card_w + gap;
-        }
-        let size = (x - gap + pad / 2.0, head + max.1 + 2.0 * pad);
-        let cross = gfx.text("\u{E8BB}", Font { size: 9.0 * unit, weight: 400, symbols: true }, 50.0 * unit)?;
-        Panel::open(gfx, window, owner, Content::Previews(cards, cross), size, unit, room)
-    }
-
-    fn open(gfx: &Gfx, window: HWND, owner: u32, content: Content, size: (f32, f32), unit: f32, room: Room) -> Result<Panel> {
-        let size = (size.0.ceil(), size.1.ceil());
-        let x = (room.center - size.0 / 2.0).min(room.right - size.0).max(room.left);
-        let at = (x.round() as i32, (room.bottom - size.1).round() as i32);
-        let surface = gfx.surface(window, size.0 as u32, size.1 as u32)?;
-        let mut open = Spring::new(0.0, SNAPPY);
+            (area, (edge, (area.h as f32 - edge - h).round()))
+        };
+        let mut open = Spring::new(0.0, if kind == PanelKind::Column { FLUID } else { SNAPPY });
         open.to = 1.0;
-        let menu = matches!(content, Content::Menu(_));
-        Ok(Panel { window, surface, content, owner, menu, unit, size, at, open, hot: None, drawn: false })
+        Panel {
+            kind,
+            owner,
+            window,
+            page,
+            unit,
+            theme: Theme::new(dark),
+            area,
+            origin,
+            photo: None,
+            surface: None,
+            open,
+            scroll: Spring::new(0.0, SNAPPY),
+            hot: None,
+            cursor: None,
+            held: None,
+            links: Vec::new(),
+            drawn: false,
+            fresh: true,
+            hand_over: false,
+        }
     }
 
-    pub fn area(&self) -> Rect {
-        Rect::new(self.at.0 as f32, self.at.1 as f32, self.size.0, self.size.1)
+    pub fn is_menu(&self) -> bool {
+        self.kind == PanelKind::Menu
+    }
+
+    /// The part of the screen to photograph for `show`.
+    pub fn area(&self) -> Area {
+        self.area
+    }
+
+    /// Now that there is a photograph, it can appear. `false` if that failed.
+    pub fn show(&mut self, gfx: &Gfx, mut strip: Strip) -> bool {
+        let at = ((strip.area.x - self.area.x) as f32, (strip.area.y - self.area.y) as f32);
+        let Ok(back) = gfx.backdrop(&strip, at) else { return false };
+        strip.clean = Vec::new();
+        self.photo = Some((strip, back));
+        self.surface = gfx.surface(self.window, self.area.w as u32, self.area.h as u32).ok();
+        for thumb in &self.page.thumbs {
+            if let Ok(link) = unsafe { DwmRegisterThumbnail(self.window, apps::hwnd(thumb.source)) } {
+                self.links.push((link, *thumb));
+            }
+        }
+        self.surface.is_some()
+    }
+
+    pub fn shown(&self) -> bool {
+        self.surface.is_some()
     }
 
     /// It has only just opened. Windows may still send it messages about the
-    /// menu before it.
-    pub fn area_is_new(&self) -> bool {
-        self.open.at < 0.02
+    /// panel before it.
+    pub fn is_new(&self) -> bool {
+        self.open.at < 0.05
+    }
+
+    /// Starts to disappear.
+    pub fn close(&mut self) {
+        self.open.to = 0.0;
+        self.held = None;
+    }
+
+    pub fn gone(&self) -> bool {
+        !self.shown() || (self.open.to == 0.0 && self.open.at < 0.03)
     }
 
     pub fn moving(&self) -> bool {
-        self.open.moving() || !self.drawn
+        self.shown() && (!self.drawn || self.open.moving() || self.scroll.moving())
     }
 
-    fn find(&self, x: f32, y: f32) -> Option<Hot> {
-        match &self.content {
-            Content::Menu(rows) => rows.iter().enumerate().find_map(|(i, row)| {
-                row.spots.iter().position(|(r, _)| r.has(x, y)).map(|j| Hot::Spot(i, j))
-            }),
-            Content::Previews(cards, _) => cards.iter().position(|c| c.card.has(x, y)).map(|i| {
-                if cards[i].close.has(x, y) { Hot::CloseCard(i) } else { Hot::Card(i) }
-            }),
+    /// Shows a changed page in the same place.
+    pub fn set_page(&mut self, page: Page) {
+        if self.kind != PanelKind::Column {
+            self.origin.1 = (self.area.h as f32 - (MARGIN * self.unit).ceil() - page.size.1).round();
         }
+        self.page = page;
+        self.drawn = false;
+        self.limit_scroll();
+        self.point(self.cursor);
+    }
+
+    pub fn set_theme(&mut self, dark: bool) {
+        self.theme = Theme::new(dark);
+        self.drawn = false;
+    }
+
+    fn limit_scroll(&mut self) {
+        let most = (self.page.size.1 + 2.0 * self.origin.1 - self.area.h as f32).max(0.0);
+        self.scroll.to = if self.kind == PanelKind::Column { self.scroll.to.clamp(0.0, most) } else { 0.0 };
+    }
+
+    pub fn wheel(&mut self, turns: f32) {
+        self.scroll.to -= turns * 90.0 * self.unit;
+        self.limit_scroll();
+        self.drawn = false;
     }
 
     /// The cursor moved to this place on the screen, or left.
     pub fn point(&mut self, at: Option<(i32, i32)>) {
-        let hot = at.and_then(|(x, y)| self.find((x - self.at.0) as f32, (y - self.at.1) as f32));
+        self.cursor = at;
+        let hot = at.filter(|_| self.shown() && self.open.to > 0.0).and_then(|(x, y)| {
+            let x = (x - self.area.x) as f32 - self.origin.0;
+            let y = (y - self.area.y) as f32 - self.origin.1 + self.scroll.at.round();
+            self.page.spots.iter().rposition(|s| s.area.has(x, y))
+        });
         if hot != self.hot {
             self.hot = hot;
             self.drawn = false;
@@ -263,135 +195,184 @@ impl Panel {
     }
 
     /// What a click does now.
-    pub fn action(&self) -> Action {
-        match (self.hot, &self.content) {
-            (Some(Hot::Spot(i, j)), Content::Menu(rows)) => rows[i].spots[j].1,
-            (Some(Hot::Card(i)), Content::Previews(cards, _)) => Action::Show(cards[i].window),
-            (Some(Hot::CloseCard(i)), Content::Previews(cards, _)) => Action::Close(cards[i].window),
-            _ => Action::Nothing,
-        }
+    pub fn action(&self) -> Option<Action> {
+        self.hot.map(|i| self.page.spots[i].action)
     }
 
-    /// The window whose preview the cursor is on.
-    pub fn pointed_window(&self) -> Option<isize> {
-        match (self.hot, &self.content) {
-            (Some(Hot::Card(i) | Hot::CloseCard(i)), Content::Previews(cards, _)) => Some(cards[i].window),
+    /// Takes hold of the slider under the cursor.
+    pub fn grab(&mut self) {
+        self.held = self.hot.and_then(|i| match &self.page.spots[i] {
+            Spot { action: Action::Slide(which), area, .. } => Some((*which, *area)),
             _ => None,
-        }
+        });
     }
 
-    /// Arrow keys walk through the menu.
+    pub fn release(&mut self) -> bool {
+        self.held.take().is_some()
+    }
+
+    /// Where the held slider should be.
+    pub fn slide(&self) -> Option<(Slider, f32)> {
+        let ((which, area), (x, _)) = (self.held?, self.cursor?);
+        Some((which, Kit::slider_value(area, (x - self.area.x) as f32 - self.origin.0)))
+    }
+
+    /// Arrow keys go to the next spot in their direction.
     pub fn key(&mut self, key: u16) {
-        let Content::Menu(rows) = &self.content else { return };
-        let all: Vec<(usize, usize)> = rows.iter().enumerate().flat_map(|(i, r)| (0..r.spots.len()).map(move |j| (i, j))).collect();
-        if all.is_empty() {
+        let spots = &self.page.spots;
+        if spots.is_empty() {
             return;
         }
-        let now = match self.hot {
-            Some(Hot::Spot(i, j)) => all.iter().position(|p| *p == (i, j)),
-            _ => None,
-        };
-        let row = |p: usize| all[p].0;
-        let next = match (VIRTUAL_KEY(key), now) {
-            (VK_DOWN, None) => 0,
-            (VK_UP, None) => all.len() - 1,
-            (VK_DOWN, Some(n)) => (n..all.len()).find(|p| row(*p) != row(n)).unwrap_or(0),
-            (VK_UP, Some(n)) => (0..n).rev().find(|p| row(*p) != row(n)).unwrap_or(all.len() - 1),
-            (VK_RIGHT, Some(n)) if n + 1 < all.len() && row(n + 1) == row(n) => n + 1,
-            (VK_LEFT, Some(n)) if n > 0 && row(n - 1) == row(n) => n - 1,
+        let (dx, dy) = match VIRTUAL_KEY(key) {
+            VK_DOWN => (0.0, 1.0),
+            VK_UP => (0.0, -1.0),
+            VK_RIGHT => (1.0, 0.0),
+            VK_LEFT => (-1.0, 0.0),
             _ => return,
         };
-        self.hot = Some(Hot::Spot(all[next].0, all[next].1));
-        self.drawn = false;
+        let next = match self.hot {
+            None if dy < 0.0 => Some(spots.len() - 1),
+            None => Some(0),
+            Some(now) => {
+                let from = spots[now].area;
+                let far = |s: &Spot| {
+                    let (x, y) = (s.area.cx() - from.cx(), s.area.cy() - from.cy());
+                    let (along, aside) = (x * dx + y * dy, (x * dy).abs() + (y * dx).abs());
+                    // Left and right stay in the same row.
+                    let row = dx == 0.0 || (s.area.t < from.cy() && s.area.b > from.cy());
+                    (row && along > 2.0 * self.unit).then_some(along + 2.0 * aside)
+                };
+                let near = spots.iter().enumerate().filter_map(|(i, s)| Some((i, far(s)?)));
+                near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|n| n.0)
+            }
+        };
+        if next.is_some() && next != self.hot {
+            self.hot = next;
+            self.drawn = false;
+        }
     }
 
-    /// Draws it and moves it a step further. Returns false if the graphics
+    /// Moves it a step further and draws it. Returns `false` if the graphics
     /// device is gone.
     pub fn frame(&mut self, gfx: &Gfx, dt: f32) -> bool {
-        let first = self.open.at == 0.0 && !self.drawn;
         self.open.step(dt, 0.002);
-        let ok = if self.drawn { true } else { self.draw(gfx) };
+        self.scroll.step(dt, 0.4);
         self.drawn = true;
-        // It rises into place.
-        let drop = ((1.0 - self.open.at) * 12.0 * self.unit).round() as i32;
-        let flags = if first { SWP_SHOWWINDOW } else { SET_WINDOW_POS_FLAGS(0) } | SWP_NOACTIVATE;
-        unsafe {
-            let _ = SetWindowPos(self.window, HWND_TOPMOST, self.at.0, self.at.1 + drop, self.size.0 as i32, self.size.1 as i32, flags);
-            if first {
-                if self.menu {
+        let Some(surface) = &self.surface else { return true };
+        let mut f = gfx.frame(surface.target(), self.unit);
+        self.draw(&mut f, (0.0, 0.0));
+        let ok = surface.present_after(0);
+        self.update_links();
+        if std::mem::take(&mut self.fresh) {
+            let a = self.area;
+            unsafe {
+                let _ = SetWindowPos(self.window, HWND_TOPMOST, a.x, a.y, a.w, a.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if self.kind != PanelKind::Previews {
                     let _ = SetForegroundWindow(self.window);
-                } else {
-                    // Without this, Windows shows plain grey instead of the blur
-                    // behind a window that is not active.
-                    SendMessageW(self.window, WM_NCACTIVATE, WPARAM(1), LPARAM(0));
                 }
             }
         }
         ok
     }
 
-    fn draw(&self, gfx: &Gfx) -> bool {
-        let u = self.unit;
-        let f = gfx.frame(self.surface.target(), u);
-        // A light veil over Windows' blur, so that text is always readable.
-        f.plain(Rect::new(-2.0, -2.0, self.size.0 + 4.0, self.size.1 + 4.0), 0.0, [0.09, 0.09, 0.11, 0.42], 0.0);
-        match &self.content {
-            Content::Menu(rows) => {
-                for (i, row) in rows.iter().enumerate() {
-                    match row.mark {
-                        Mark::Line => {
-                            let y = row.area.cy().round();
-                            f.plain(Rect { l: row.area.l + 8.0 * u, t: y, r: row.area.r - 8.0 * u, b: y + 1.0 }, 0.0, [1.0, 1.0, 1.0, 0.14], 0.0);
-                        }
-                        Mark::Chosen(n) => {
-                            let (first, last) = (row.spots[0].0, row.spots[row.spots.len() - 1].0);
-                            f.plain(Rect { l: first.l, r: last.r, ..first }, 7.0 * u, [1.0, 1.0, 1.0, 0.08], 0.0);
-                            f.plain(row.spots[n].0.grow(-1.0 * u), 6.0 * u, [1.0, 1.0, 1.0, 0.22], 0.0);
-                        }
-                        _ => {}
+    /// Where things are while it opens: how visible, how large, how far aside.
+    fn state(&self) -> (f32, f32, f32) {
+        let open = self.open.at;
+        match self.kind {
+            PanelKind::Column => (1.0, 1.0, (1.0 - open) * (self.area.w as f32)),
+            _ if self.open.moving() => (open.clamp(0.0, 1.0), 0.93 + 0.07 * open, 0.0),
+            _ => (open, 1.0, 0.0),
+        }
+    }
+
+    /// Draws it with its window's corner at `at`.
+    pub fn draw(&self, f: &mut Frame, at: (f32, f32)) {
+        let Some((strip, back)) = &self.photo else { return };
+        let (fade, zoom, slide) = self.state();
+        f.fade = fade;
+        f.zoom = zoom;
+        f.about = (self.page.size.0 / 2.0, self.page.size.1);
+        f.slide = at.0 + self.origin.0 + slide.round();
+        f.lift = at.1 + self.origin.1 - self.scroll.at.round();
+        self.pieces(f, &self.page.pieces, strip, back, at);
+        (f.fade, f.zoom, f.slide, f.lift) = (1.0, 1.0, 0.0, 0.0);
+    }
+
+    fn pieces(&self, f: &Frame, pieces: &[Piece], strip: &Strip, back: &Backdrop, at: (f32, f32)) {
+        for piece in pieces {
+            match piece {
+                Piece::Glass(area, radius) => {
+                    let on = area.moved(f.slide - at.0 + self.area.x as f32, f.lift - at.1 + self.area.y as f32);
+                    if on.b < self.area.y as f32 - 40.0 || on.t > (self.area.y + self.area.h) as f32 + 40.0 {
+                        continue;
                     }
-                    if let Some(Hot::Spot(r, s)) = self.hot {
-                        if r == i {
-                            f.plain(row.spots[s].0, 6.0 * u, HOVER, 0.0);
-                        }
-                    }
-                    if let Mark::Switch(on) = row.mark {
-                        let track = Rect::around(row.area.r - 26.0 * u, row.area.cy(), 32.0 * u, 18.0 * u);
-                        f.plain(track, 9.0 * u, if on { ACCENT } else { [1.0, 1.0, 1.0, 0.22] }, 0.0);
-                        let x = if on { track.r - 9.0 * u } else { track.l + 9.0 * u };
-                        f.plain(Rect::around(x, track.cy(), 14.0 * u, 14.0 * u), 7.0 * u, WHITE, 0.0);
-                    }
-                    for (text, x, y, dim) in &row.texts {
-                        f.text(*x, *y, text, if *dim { DIM } else { INK });
+                    let tint = self.theme.tint(strip.light_at(on.l, on.t, on.r, on.b));
+                    f.glass(*area, &GlassLook { radius: *radius, opacity: 1.0, tint, rim: 0.85, shadow: 0.34, glow: (0.0, 0.0, 0.0) }, back);
+                }
+                Piece::Plain(area, radius, color) => f.plain(*area, *radius, *color, 0.0),
+                Piece::Light(i) if self.hot == Some(*i) => {
+                    let spot = &self.page.spots[*i];
+                    match spot.lit {
+                        Lit::Glow => f.plain(spot.area, spot.radius, self.theme.glow, 0.0),
+                        Lit::Accent => f.plain(spot.area, spot.radius, self.theme.accent, 0.0),
+                        Lit::No => {}
                     }
                 }
-            }
-            Content::Previews(cards, cross) => {
-                for (i, c) in cards.iter().enumerate() {
-                    let hot = matches!(self.hot, Some(Hot::Card(n) | Hot::CloseCard(n)) if n == i);
-                    if hot {
-                        f.plain(c.card, 8.0 * u, HOVER, 0.0);
-                        if self.hot == Some(Hot::CloseCard(i)) {
-                            f.plain(c.close, 5.0 * u, [0.90, 0.22, 0.20, 1.0], 0.0);
-                        }
-                        f.text(c.close.cx() - cross.w / 2.0, c.close.cy() - cross.h / 2.0, cross, INK);
+                Piece::Light(_) => {}
+                Piece::Text(picture, x, y, color, spot) => {
+                    let lit = spot.is_some() && *spot == self.hot;
+                    f.text(*x, *y, picture, if lit { WHITE } else { *color });
+                }
+                Piece::Image(area, picture, radius) => f.sprite(*area, picture, &SpriteLook { radius: *radius, ..Default::default() }),
+                Piece::When(spots, inner) => {
+                    if self.hot.is_some_and(|h| spots.contains(&h)) {
+                        self.pieces(f, inner, strip, back, at);
                     }
-                    f.text(c.card.l + 9.0 * u, c.close.cy() - c.title.h / 2.0, &c.title, INK);
                 }
             }
         }
-        self.surface.present()
+    }
+
+    /// Windows draws the live pictures itself, on top.
+    fn update_links(&self) {
+        let (fade, zoom, _) = self.state();
+        let (x, y) = (self.origin.0 + self.page.size.0 / 2.0, self.origin.1 + self.page.size.1);
+        for (link, thumb) in &self.links {
+            let a = thumb.area.moved(self.origin.0, self.origin.1);
+            let z = |v: f32, about: f32| (about + (v - about) * zoom).round() as i32;
+            let show = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+                rcDestination: RECT { left: z(a.l, x), top: z(a.t, y), right: z(a.r, x), bottom: z(a.b, y) },
+                opacity: (fade * 255.0) as u8,
+                fVisible: true.into(),
+                ..Default::default()
+            };
+            unsafe {
+                let _ = DwmUpdateThumbnailProperties(*link, &show);
+            }
+        }
+    }
+
+    /// Opens at once, for the preview picture.
+    pub fn pretend(&mut self, gfx: &Gfx, mut strip: Strip, hot: Option<Action>) {
+        let at = ((strip.area.x - self.area.x) as f32, (strip.area.y - self.area.y) as f32);
+        self.photo = gfx.backdrop(&strip, at).ok().map(|back| {
+            strip.clean = Vec::new();
+            (strip, back)
+        });
+        self.open.jump(1.0);
+        self.hot = hot.and_then(|a| self.page.spots.iter().position(|s| s.action == a));
     }
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
         unsafe {
-            let _ = ShowWindow(self.window, SW_HIDE);
-            if let Content::Previews(cards, _) = &self.content {
-                for c in cards {
-                    let _ = DwmUnregisterThumbnail(c.thumbnail);
-                }
+            for (link, _) in &self.links {
+                let _ = DwmUnregisterThumbnail(*link);
+            }
+            if self.shown() && !self.hand_over {
+                let _ = ShowWindow(self.window, SW_HIDE);
             }
         }
     }

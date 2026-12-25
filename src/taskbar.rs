@@ -10,13 +10,14 @@ use crate::registry;
 use crate::wallpaper::Area;
 use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const KEY: &str = r"Software\GlassDock";
+pub const KEY: &str = if crate::TRIAL { r"Software\GlassDockTrial" } else { r"Software\GlassDock" };
 /// Exists only while the taskbar is hidden. 1 = it already hid itself before.
 const UNDO: &str = "TaskbarHidItself";
 
@@ -87,19 +88,14 @@ pub enum Peek {
 }
 
 pub fn peek_state() -> Peek {
-    let class_of = |window: HWND| unsafe {
-        let mut name = [0u16; 64];
-        let n = GetClassNameW(window, &mut name).max(0) as usize;
-        String::from_utf16_lossy(&name[..n])
-    };
     // The flyout with hidden icons, and the menus of icons.
     let opened = |class: &str| class.starts_with("TopLevelWindowForOverflow") || class == "NotifyIconOverflowWindow" || class == "#32768";
     unsafe {
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         let below = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
-        let front = class_of(GetForegroundWindow());
-        if is_taskbar(below) || opened(&class_of(below)) || opened(&front) {
+        let front = class_name(GetForegroundWindow());
+        if is_taskbar(below) || opened(&class_name(below)) || opened(&front) {
             Peek::Busy
         } else if front == "Shell_TrayWnd" {
             Peek::Waiting
@@ -165,18 +161,79 @@ pub fn release(window: HWND) {
     unsafe { SHAppBarMessage(ABM_REMOVE, &mut bar(window)) };
 }
 
+/// What lies where the dock is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cover {
+    None,
+    /// A window that fills the screen, or snapped to a side of it.
+    Window,
+    /// A full-screen app: a video, a presentation or a game.
+    Screen,
+}
+
+fn class_name(window: HWND) -> String {
+    let mut name = [0u16; 64];
+    let n = unsafe { GetClassNameW(window, &mut name) }.max(0) as usize;
+    String::from_utf16_lossy(&name[..n])
+}
+
+/// Finds out what covers the dock's place. `dock` is that place on the screen;
+/// the windows in `ours` do not count.
+pub fn cover(monitor: Area, dock: Area, ours: &[isize]) -> Cover {
+    if full_screen_app(monitor) {
+        return Cover::Screen;
+    }
+    struct Search<'a> {
+        dock: Area,
+        ours: &'a [isize],
+        found: Cover,
+    }
+    unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
+        let search = &mut *(search.0 as *mut Search);
+        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() || !covers(window, search.dock) {
+            return true.into();
+        }
+        let class = class_name(window);
+        if class == "Progman" || class == "WorkerW" {
+            return false.into(); // the desktop hides everything behind it, as after Win + D
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+        let passive = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0) != 0;
+        if cloaked != 0 || passive || NOT_APPS.contains(&class.as_str()) || search.ours.contains(&(window.0 as isize)) {
+            return true.into();
+        }
+        search.found = Cover::Window;
+        false.into()
+    }
+    let mut search = Search { dock, ours, found: Cover::None };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut _ as isize)); // from front to back
+    }
+    search.found
+}
+
+/// Whether a window is maximised or reaches down over the dock with most of the
+/// height of the screen, like one that is snapped to the side.
+unsafe fn covers(window: HWND, dock: Area) -> bool {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(window, &mut r);
+    let meets = r.left < dock.x + dock.w && r.right > dock.x && r.top < dock.y && r.bottom > dock.y;
+    // A snapped window ends at the edge, except for its invisible frame. One that
+    // was pushed beyond the edge by hand does not count.
+    let bottom = dock.y + dock.h;
+    let snapped = (-2..=16).contains(&(r.bottom - bottom)) && r.bottom - r.top > bottom / 2;
+    meets && (IsZoomed(window).as_bool() || snapped)
+}
+
+/// The desktop, the Start menu and the like also cover the screen.
+const NOT_APPS: [&str; 6] = ["Progman", "WorkerW", "Shell_TrayWnd", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow", "ForegroundStaging"];
+
 /// Whether the window in front covers this whole monitor.
-pub fn full_screen_app(monitor: Area) -> bool {
+fn full_screen_app(monitor: Area) -> bool {
     unsafe {
         let front = GetForegroundWindow();
-        if front.is_invalid() || !IsWindowVisible(front).as_bool() {
-            return false;
-        }
-        let mut name = [0u16; 64];
-        let n = GetClassNameW(front, &mut name).max(0) as usize;
-        let class = String::from_utf16_lossy(&name[..n]);
-        // The desktop, the Start menu and the like also cover the screen.
-        if ["Progman", "WorkerW", "Shell_TrayWnd", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow", "ForegroundStaging"].contains(&class.as_str()) {
+        if front.is_invalid() || !IsWindowVisible(front).as_bool() || NOT_APPS.contains(&class_name(front).as_str()) {
             return false;
         }
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -190,6 +247,25 @@ pub fn full_screen_app(monitor: Area) -> bool {
         let maximized = IsZoomed(front).as_bool() && GetWindowLongPtrW(front, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
         covers && Area::from(info.rcMonitor) == monitor && !maximized
     }
+}
+
+/// How a window lies on the screen, in short. It changes when the window is
+/// maximised, snapped or made full screen, but rarely while it is moved.
+pub fn posture(window: HWND, bottom: i32) -> (bool, bool, bool) {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(window, &mut r);
+        (IsZoomed(window).as_bool(), (-2..=16).contains(&(r.bottom - bottom)), r.top <= 0)
+    }
+}
+
+/// Whether the cursor can be seen and touches the lower edge of the screen
+/// between two places. Games hide it.
+pub fn cursor_at_edge(monitor: Area, l: i32, r: i32) -> bool {
+    let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+    let known = unsafe { GetCursorInfo(&mut info) }.is_ok();
+    let at = info.ptScreenPos;
+    known && info.flags == CURSOR_SHOWING && at.y >= monitor.y + monitor.h - 2 && at.x >= l && at.x < r
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +285,7 @@ pub fn start_guard() -> Option<HANDLE> {
 }
 
 /// The class of the dock's hidden main window.
-pub const HUB_CLASS: windows::core::PCWSTR = w!("GlassDockHub");
+pub const HUB_CLASS: windows::core::PCWSTR = if crate::TRIAL { w!("GlassDockTrialHub") } else { w!("GlassDockHub") };
 
 /// Runs in the second process: waits for the dock to end, or for Ctrl + Alt + D,
 /// and brings the taskbar back. It sleeps all the time in between.

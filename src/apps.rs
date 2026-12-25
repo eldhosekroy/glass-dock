@@ -199,6 +199,18 @@ pub fn title(handle: isize) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// How large the live picture of a window is, shown in the window `on`.
+pub fn picture_size(on: HWND, handle: isize) -> (f32, f32) {
+    use windows::Win32::Graphics::Dwm::{DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail};
+    let ask = || unsafe {
+        let link = DwmRegisterThumbnail(on, hwnd(handle)).ok()?;
+        let size = DwmQueryThumbnailSourceSize(link).ok();
+        let _ = DwmUnregisterThumbnail(link);
+        size.filter(|s| s.cx > 0 && s.cy > 0).map(|s| (s.cx as f32, s.cy as f32))
+    };
+    ask().unwrap_or((160.0, 100.0))
+}
+
 pub fn exists(handle: isize) -> bool {
     unsafe { IsWindow(hwnd(handle)).as_bool() }
 }
