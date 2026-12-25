@@ -133,6 +133,8 @@ pub struct Font {
     pub size: f32,
     pub weight: i32,
     pub symbols: bool,
+    /// Drawn for very large letters.
+    pub large: bool,
 }
 
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -379,7 +381,11 @@ impl Gfx {
 
     fn layout(&self, text: &str, font: Font, max: f32, lines: u32) -> Result<(IDWriteTextLayout, u32, u32)> {
         unsafe {
-            let family: PCWSTR = if font.symbols { w!("Segoe Fluent Icons") } else { w!("Segoe UI Variable Text") };
+            let family: PCWSTR = match font {
+                Font { symbols: true, .. } => w!("Segoe Fluent Icons"),
+                Font { large: true, .. } => w!("Segoe UI Variable Display"),
+                _ => w!("Segoe UI Variable Text"),
+            };
             let format = self.dwrite.CreateTextFormat(
                 family, None, DWRITE_FONT_WEIGHT(font.weight), DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL, font.size, w!(""),
@@ -521,6 +527,13 @@ pub struct SpriteLook {
     pub shadow: f32,
     /// Rounds the corners off.
     pub radius: f32,
+}
+
+/// How strong the tint of glass is, if the user wants it `glass` percent frosted.
+/// Up to the middle it grows from `clear` to `usual`, and then until it is frosted.
+pub fn frosted(glass: u32, clear: f32, usual: f32) -> f32 {
+    let frost = glass as f32 / 50.0;
+    if frost <= 1.0 { clear + (usual - clear) * frost } else { usual + (0.82 - usual) * (frost - 1.0) }
 }
 
 impl Default for SpriteLook {

@@ -1,11 +1,12 @@
 //! The dock: what is on it, where it goes, how it reacts and how it is drawn.
-//! It also passes events on to the menu bar and the Start menu (dock/top.rs), and
-//! to the settings window (dock/app.rs).
+//! It also passes events on to the menu bar and the Start menu (dock/top.rs), to
+//! the clock on the desktop (dock/desk.rs), and to the settings window (dock/app.rs).
 
 use crate::app::AppWindow;
 use crate::apps::{self, AppId, Pin, Window, Windows};
 use crate::art;
 use crate::bar::{Bar, Part, Status};
+use crate::clock::Clock;
 use crate::genie::Genie;
 use crate::gfx::*;
 use crate::icons::{self, Icon};
@@ -31,6 +32,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod app;
+mod desk;
 mod top;
 
 // All lengths are in units: 1/96 inch, multiplied by the screen's scaling.
@@ -60,6 +62,7 @@ const TIMER_REFRESH: usize = 10;
 const TIMER_TRASH: usize = 11;
 const TIMER_BAR: usize = 12;
 const TIMER_APPS: usize = 13;
+const TIMER_DESK: usize = 14;
 
 /// A new wallpaper is written in small steps; this long after one, it is worth a look.
 const WALLPAPER_PAUSE: u32 = 60;
@@ -204,14 +207,16 @@ pub struct Handles {
     pub panel: HWND,
     pub bar: HWND,
     pub start: HWND,
+    /// On the desktop, behind all apps.
+    pub clock: HWND,
     /// The settings. Unlike the others, it is an ordinary window.
     pub app: HWND,
 }
 
 impl Handles {
     /// All that can be seen, except for the settings.
-    fn visible(&self) -> [isize; 5] {
-        [self.show, self.touch, self.panel, self.bar, self.start].map(|w| w.0 as isize)
+    fn visible(&self) -> [isize; 6] {
+        [self.show, self.touch, self.panel, self.bar, self.start, self.clock].map(|w| w.0 as isize)
     }
 }
 
@@ -234,6 +239,9 @@ pub struct Dock {
     bar: Bar,
     start: StartMenu,
     app: AppWindow,
+    /// The clock on the desktop, and the latest wallpaper asked for it.
+    face: Clock,
+    clock_asked: u32,
     /// Windows starts the dock at sign-in.
     startup: bool,
     /// What was typed into the search.
@@ -361,6 +369,8 @@ impl Dock {
             bar: Bar::new(handles.bar),
             start: StartMenu::new(handles.start),
             app: AppWindow::new(handles.app),
+            face: Clock::new(handles.clock),
+            clock_asked: 0,
             startup: false,
             query: String::new(),
             named: Front::default(),
@@ -533,6 +543,7 @@ impl Dock {
         self.broken |= !self.bar.fit(&self.gfx, metrics.unit, metrics.monitor);
         let (m, bar) = (metrics.monitor, self.bar.area());
         self.start.fit(metrics.unit, m, (bar.y + bar.h, m.y + m.h - metrics.reserved()));
+        self.fit_clock();
         (self.panel, self.leaving) = (None, None);
         self.texts = Texts::default();
         self.genie = None;
@@ -568,7 +579,7 @@ impl Dock {
     /// Makes the labels and pictures that are missing.
     fn make_pictures(&mut self) {
         let u = self.metrics.unit;
-        let font = Font { size: 13.0 * u, weight: 500, symbols: false };
+        let font = Font { size: 13.0 * u, weight: 500, symbols: false, large: false };
         for item in &mut self.items {
             if item.label.is_none() {
                 let name = match &item.kind {
@@ -600,40 +611,31 @@ impl Dock {
         let now = self.wallpaper.as_ref().or(self.behind.as_ref());
         let known = now.map_or(0, |b| b.strip.signature);
         beside(move || {
-            let loaded = match wallpaper::load(&want, known, wait) {
-                Loaded::New(strips) => Loaded::New(Self::shrink_backdrops(strips)),
-                other => other,
-            };
-            post.send(Event::Backdrop(id, loaded));
+            post.send(Event::Backdrop(id, wallpaper::load(&want, known, wait)));
         });
     }
 
-    /// The parts of the wallpaper behind the dock, the menu bar and the settings.
-    pub fn wanted(&self) -> [Wanted; 3] {
-        let desktop = unsafe {
-            Area {
-                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
-                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
-                w: GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                h: GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            }
-        };
+    /// The parts of the wallpaper behind the dock, the menu bar, the settings and,
+    /// if there is one, the clock.
+    pub fn wanted(&self) -> Vec<Wanted> {
+        let desktop = desk::desktop();
         let u = self.metrics.unit;
-        let part = |strip, blur| Wanted { monitor: self.metrics.monitor, desktop, strip, blur };
-        [part(self.metrics.strip(), 9.0 * u), part(self.bar.area(), 14.0 * u), part(self.metrics.monitor, 44.0 * u)]
-    }
-
-    /// The one for the settings is blurred so much that a small one is enough.
-    fn shrink_backdrops(strips: Vec<Strip>) -> Vec<Strip> {
-        strips.into_iter().enumerate().map(|(i, s)| if i == 2 { s.shrunk(4) } else { s }).collect()
+        let part = |strip, blur, rough| Wanted { monitor: self.metrics.monitor, desktop, strip, blur, rough };
+        let mut all = vec![part(self.metrics.strip(), 9.0 * u, false), part(self.bar.area(), 14.0 * u, false), part(self.metrics.monitor, 44.0 * u, true)];
+        all.extend(self.face.is_on().then(|| self.clock_wants()));
+        all
     }
 
     pub fn set_backdrop(&mut self, strips: Vec<Strip>) {
-        if let Ok([dock, bar, all]) = <[Strip; 3]>::try_from(strips) {
+        let mut strips = strips.into_iter();
+        if let (Some(dock), Some(bar), Some(all)) = (strips.next(), strips.next(), strips.next()) {
             self.put_behind(dock, false);
             self.bar.set_back(&self.gfx, bar);
             self.app.set_back(&self.gfx, all);
             self.dirty = true;
+        }
+        if let Some(clock) = strips.next() {
+            self.set_clock_back(None, clock);
         }
     }
 
@@ -1049,6 +1051,7 @@ impl Dock {
             | Event::Key(From::Start, _) | Event::Char(From::Start, _) | Event::StartInactive(_) => self.on_start(event),
             Event::Move(From::App, ..) | Event::Leave(From::App) | Event::Down(From::App, _) | Event::Up(From::App, _) | Event::Wheel(From::App, _)
             | Event::Key(From::App, _) | Event::Char(From::App, _) | Event::AppActive(_) | Event::AppClose | Event::AppOpen => self.on_app(event),
+            Event::Move(From::Clock, ..) | Event::Leave(From::Clock) | Event::Down(From::Clock, _) | Event::Up(From::Clock, _) | Event::Wheel(From::Clock, _) => self.on_clock(event),
             Event::Badge(icon) => self.set_badge(&icon),
             Event::Key(..) | Event::Char(..) => {}
             Event::WinKey => {
@@ -1100,6 +1103,9 @@ impl Dock {
                     self.timer(TIMER_SYNC, 30); // the order of the windows changed
                     self.dirty = true;
                 }
+                self.lay_clock();
+                // The desktop goes up or down a little later than the front changes.
+                self.timer(TIMER_DESK, 300);
                 self.check_cover();
             }
             Event::Attention(window) => {
@@ -1134,6 +1140,8 @@ impl Dock {
                 }
             },
             Event::Backdrop(..) => {} // a newer look is on its way
+            Event::ClockBack(id, strip) => self.set_clock_back(Some(id), strip),
+            Event::Order => self.lay_clock(),
             Event::Explorer => self.arrange(),
             Event::TaskbarShown => {
                 if self.settings.is(Switch::Replace) && !self.peeking {
@@ -1234,6 +1242,7 @@ impl Dock {
                     self.status.time = now;
                     self.update_bar();
                 }
+                self.tell_time();
                 self.timer(TIMER_CLOCK, status::until_next_minute());
                 // Signal strength has no event of its own.
                 if let (Net::Wifi(_), Some(post)) = (self.status.net, self.post.clone()) {
@@ -1242,6 +1251,7 @@ impl Dock {
             }
             TIMER_SYNC => {
                 self.sync();
+                self.lay_clock();
                 self.check_cover();
             }
             TIMER_PREVIEW => {
@@ -1303,6 +1313,7 @@ impl Dock {
                     self.toggle_start();
                 }
             }
+            TIMER_DESK => self.lay_clock(),
             TIMER_TRASH => self.look_at_trash(),
             TIMER_APPS => {
                 self.list_apps();
@@ -1964,7 +1975,12 @@ impl Dock {
                 self.unpin(number);
             }
             Action::Settings(section) => self.open_app(Some(section)),
-            Action::Flip(what) => self.flip(what),
+            Action::Flip(what) => {
+                if self.panel.as_ref().is_some_and(Panel::is_menu) {
+                    self.close_panel(); // it was chosen in the menu of the clock
+                }
+                self.flip(what);
+            }
             Action::Choose(which, value) => {
                 self.change(which, value);
                 self.changed(which);
@@ -2110,6 +2126,7 @@ impl Dock {
             || self.bar.moving()
             || self.start.moving()
             || self.app.moving()
+            || self.face.moving()
             || [&self.wave_at, &self.wave_on, &self.shown, &self.ink].iter().any(|s| s.moving())
             || self.items.iter().any(|i| {
                 i.hop.is_some() || [&i.room, &i.shift, &i.press, &i.dot, &i.tag].iter().any(|s| s.moving())
@@ -2192,6 +2209,9 @@ impl Dock {
             let facts = self.facts();
             ok &= self.app.frame(&self.gfx, dt, &facts);
         }
+        if self.face.moving() {
+            ok &= self.face.frame(&self.gfx, dt, self.settings.get(Number::Glass));
+        }
         if let Some(surface) = &self.surface {
             self.draw(surface.target(), false);
             ok &= surface.present();
@@ -2228,10 +2248,7 @@ impl Dock {
         let mix = |a: f32, b: f32| a + (b - a) * light;
         // Over an app the glass is a little stronger, as text can lie behind it.
         let strong = if behind.photo { 0.20 } else { 0.0 };
-        // Up to the middle of the slider it becomes stronger, then frosted.
-        let frost = self.settings.get(Number::Glass) as f32 / 50.0;
-        let usual = mix(0.24, 0.30) + strong;
-        let strength = if frost <= 1.0 { 0.02 + (usual - 0.02) * frost } else { usual + (0.82 - usual) * (frost - 1.0) };
+        let strength = frosted(self.settings.get(Number::Glass), 0.02, mix(0.24, 0.30) + strong);
         let look = GlassLook {
             radius: m.glass_height() * 0.36,
             opacity: 1.0,

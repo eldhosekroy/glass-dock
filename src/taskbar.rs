@@ -255,6 +255,46 @@ fn class_name(window: HWND) -> String {
     String::from_utf16_lossy(&name[..n])
 }
 
+/// Puts a window right above the desktop, below all apps. After Win + D the desktop
+/// lies on top of everything, and the window has to follow it there and back.
+pub fn lay_on_desktop(window: HWND) {
+    let put = |after: HWND| unsafe {
+        let _ = SetWindowPos(window, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    };
+    unsafe {
+        let mut on = RECT::default();
+        let _ = GetWindowRect(window, &mut on);
+        let is_desktop = |other: HWND| {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(other, &mut r);
+            let meets = r.left < on.right && r.right > on.left && r.top < on.bottom && r.bottom > on.top;
+            meets && matches!(class_name(other).as_str(), "Progman" | "WorkerW")
+        };
+        // Is the desktop somewhere between the window and the front?
+        let mut next = GetWindow(window, GW_HWNDPREV);
+        while let Ok(above) = next {
+            next = GetWindow(above, GW_HWNDPREV);
+            if IsWindowVisible(above).as_bool() && is_desktop(above) {
+                return put(next.unwrap_or(HWND_TOP));
+            }
+        }
+        // Is an app somewhere between the window and the desktop?
+        let mut next = GetWindow(window, GW_HWNDNEXT);
+        while let Ok(below) = next {
+            next = GetWindow(below, GW_HWNDNEXT);
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(below, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+            if !IsWindowVisible(below).as_bool() || IsIconic(below).as_bool() || cloaked != 0 {
+                continue;
+            }
+            if !is_desktop(below) {
+                put(HWND_BOTTOM);
+            }
+            return;
+        }
+    }
+}
+
 /// Finds out what covers the dock's place. `dock` is that place on the screen;
 /// the windows in `ours` do not count.
 pub fn cover(monitor: Area, dock: Area, ours: &[isize]) -> Cover {

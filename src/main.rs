@@ -1,9 +1,9 @@
 //! A liquid glass dock in place of the Windows taskbar.
 //!
-//! Seven windows: a hidden one that listens for Windows' messages, one that shows
+//! Eight windows: a hidden one that listens for Windows' messages, one that shows
 //! the dock and lets every click through, an invisible one that takes clicks
 //! exactly where the dock is, one for menus and previews, the menu bar, the
-//! Start menu, and the settings. All of them only note down what happened; the loop at the end
+//! Start menu, the clock on the desktop, and the settings. All of them only note down what happened; the loop at the end
 //! passes it on to the dock and draws. When nothing moves, it sleeps.
 
 #![windows_subsystem = "windows"]
@@ -37,8 +37,9 @@ thread_local! {
     static SHELL: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
     /// How the window in front lay on the screen last time.
     static POSTURE: Cell<(isize, (bool, bool, bool))> = const { Cell::new((0, (false, false, false))) };
-    /// The cursor is on the dock, the panel, the menu bar, the Start menu, the settings.
-    static INSIDE: Cell<[bool; 5]> = const { Cell::new([false; 5]) };
+    /// The cursor is on the dock, the panel, the menu bar, the Start menu, the
+    /// settings, the clock.
+    static INSIDE: Cell<[bool; 6]> = const { Cell::new([false; 6]) };
 }
 
 /// Another copy was started: the settings should open.
@@ -122,6 +123,7 @@ unsafe fn run(again: bool) -> Result<End> {
     dock.fetch_all();
     let _hooks = watch_windows(hub);
     let mut tray_hook = watch_taskbar();
+    let mut desk_hook = watch_desktop();
     let mut front_hook = watch_moves(GetForegroundWindow());
 
     let folder = HSTRING::from(themes_folder().as_os_str());
@@ -148,7 +150,7 @@ unsafe fn run(again: bool) -> Result<End> {
                 }
             }
             match event {
-                Event::Explorer => tray_hook = watch_taskbar(),
+                Event::Explorer => (tray_hook, desk_hook) = (watch_taskbar(), watch_desktop()),
                 Event::Front(window) => front_hook = watch_moves(HWND(window as _)).or(front_hook),
                 _ => {}
             }
@@ -194,7 +196,7 @@ unsafe fn run(again: bool) -> Result<End> {
             }
             _ => {}
         }
-        let _ = (&tray_hook, &front_hook);
+        let _ = (&tray_hook, &desk_hook, &front_hook);
     }
 }
 
@@ -224,6 +226,7 @@ unsafe fn create_windows() -> Result<Handles> {
     class(w!("GlassDockPanel"), Some(panel_proc));
     class(w!("GlassDockBar"), Some(bar_proc));
     class(w!("GlassDockStart"), Some(start_proc));
+    class(w!("GlassDockClock"), Some(clock_proc));
     // The settings also show up beside other apps, so they need an icon.
     let icon = LoadIconW(instance, PCWSTR(1 as _)).unwrap_or_default();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(app_proc), hInstance: instance, lpszClassName: w!("GlassDockApp"), hCursor: arrow, hIcon: icon, ..Default::default() });
@@ -239,6 +242,7 @@ unsafe fn create_windows() -> Result<Handles> {
         panel: create(w!("GlassDockPanel"), w!("Glass Dock"), quiet)?,
         bar: create(w!("GlassDockBar"), w!("Glass Dock"), quiet)?,
         start: create(w!("GlassDockStart"), w!("Glass Dock"), quiet)?,
+        clock: create(w!("GlassDockClock"), w!("Glass Dock"), quiet & !WS_EX_TOPMOST)?,
         app: CreateWindowExW(
             WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP, w!("GlassDockApp"), w!("Glass Dock"),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, 1, 1, None, None, instance, None,
@@ -276,6 +280,16 @@ unsafe fn watch_taskbar() -> Option<Hook> {
     Some(Hook(SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_window_event), pid, thread, WINEVENT_OUTOFCONTEXT)))
 }
 
+/// Notices when the desktop goes above all windows or back, as with Win + D. If it
+/// was in front before, Windows reports it in no other way.
+unsafe fn watch_desktop() -> Option<Hook> {
+    let window = FindWindowW(w!("Progman"), None).ok()?;
+    let mut pid = 0;
+    let thread = GetWindowThreadProcessId(window, Some(&mut pid));
+    let event = EVENT_OBJECT_REORDER;
+    Some(Hook(SetWinEventHook(event, event, None, Some(on_window_event), pid, thread, WINEVENT_OUTOFCONTEXT)))
+}
+
 /// Notices when the window in front is maximised, snapped or made full screen.
 /// Windows reports every step of every movement, so only this one is watched.
 unsafe fn watch_moves(window: HWND) -> Option<Hook> {
@@ -289,6 +303,12 @@ unsafe fn watch_moves(window: HWND) -> Option<Hook> {
 }
 
 unsafe extern "system" fn on_window_event(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if event == EVENT_OBJECT_REORDER {
+        if window == GetDesktopWindow() {
+            push(Event::Order);
+        }
+        return;
+    }
     if object != OBJID_WINDOW.0 || child != 0 {
         return;
     }
@@ -373,6 +393,13 @@ unsafe extern "system" fn panel_proc(window: HWND, message: u32, w: WPARAM, l: L
 
 unsafe extern "system" fn bar_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match mouse(From::Bar, window, message, w, l) {
+        Some(result) => result,
+        None => DefWindowProcW(window, message, w, l),
+    }
+}
+
+unsafe extern "system" fn clock_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match mouse(From::Clock, window, message, w, l) {
         Some(result) => result,
         None => DefWindowProcW(window, message, w, l),
     }

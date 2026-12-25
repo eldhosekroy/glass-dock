@@ -21,6 +21,15 @@ pub struct Area {
     pub h: i32,
 }
 
+impl Area {
+    /// The smallest one that holds both.
+    pub fn with(self, other: Area) -> Area {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let (r, b) = ((self.x + self.w).max(other.x + other.w), (self.y + self.h).max(other.y + other.h));
+        Area { x, y, w: r - x, h: b - y }
+    }
+}
+
 impl From<RECT> for Area {
     fn from(r: RECT) -> Area {
         Area { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }
@@ -42,20 +51,6 @@ pub struct Strip {
 }
 
 impl Strip {
-    /// Only the blurred copy, and even smaller. Enough for a background that is
-    /// blurred so much that nothing can be made out.
-    pub fn shrunk(self, by: usize) -> Strip {
-        let (w, h) = (self.soft_size.0 as usize, self.soft_size.1 as usize);
-        let (sw, sh) = ((w / by).max(1), (h / by).max(1));
-        let mut soft = Vec::with_capacity(sw * sh * 4);
-        for y in 0..sh {
-            for x in 0..sw {
-                soft.extend_from_slice(&self.soft[(y * h / sh * w + x * w / sw) * 4..][..4]);
-            }
-        }
-        Strip { clean: Vec::new(), soft, soft_size: (sw as u32, sh as u32), ..self }
-    }
-
     /// How bright it is between two places on the screen, 0..1.
     pub fn light_at(&self, l: f32, t: f32, r: f32, b: f32) -> f32 {
         let (w, h) = (self.soft_size.0 as usize, self.soft_size.1 as usize);
@@ -110,6 +105,9 @@ pub fn place(fit: Fit, img: (i32, i32), monitor: Area, desktop: Area) -> Area {
     Area { x: on.x + (on.w - w) / 2, y: on.y + (on.h - h) / 2, w, h }
 }
 
+/// How many pixels become one, across and down, in a rough copy.
+const ROUGH: usize = 4;
+
 /// Which screen, which part of it, and how much to blur (in pixels).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Wanted {
@@ -117,9 +115,12 @@ pub struct Wanted {
     pub desktop: Area,
     pub strip: Area,
     pub blur: f32,
+    /// Only for a background that is blurred so much that nothing can be made out:
+    /// a small copy is enough, and none that is clean.
+    pub rough: bool,
 }
 
-/// Reads parts of the wallpaper of one monitor, unless its signature is `known`.
+/// Reads parts of the wallpaper, all of the same monitor, unless its signature is `known`.
 /// With `wait`, a picture that Windows has not finished is reported instead of
 /// guessed. The thread must have COM.
 pub fn load(wants: &[Wanted], known: u64, wait: bool) -> Loaded {
@@ -144,23 +145,48 @@ pub fn load(wants: &[Wanted], known: u64, wait: bool) -> Loaded {
     if signature == known {
         return Loaded::Same;
     }
-    let mut strips = Vec::new();
-    for want in wants {
-        let mut px = current.color.repeat((want.strip.w * want.strip.h) as usize);
-        let drawn = current.path.is_empty() || draw_picture(&mut px, want, &current.path, current.fit).is_ok();
-        if wait && !drawn {
-            return Loaded::NotReady;
-        }
-        strips.push(soften(px, want.strip, want.blur, signature));
+    // Unpacking the picture takes the longest, so it is done once for all parts.
+    let all = wants.iter().skip(1).fold(first.strip, |all, want| all.with(want.strip));
+    let mut px = current.color.repeat((all.w * all.h) as usize);
+    let drawn = current.path.is_empty() || draw_picture(&mut px, &Wanted { strip: all, ..*first }, &current.path, current.fit).is_ok();
+    if wait && !drawn {
+        return Loaded::NotReady;
     }
-    Loaded::New(strips)
+    Loaded::New(wants.iter().map(|want| finish(cut(&px, all, want.strip), want, signature)).collect())
+}
+
+/// Adds the blurred copy, the way it is wanted.
+fn finish(px: Vec<u8>, want: &Wanted, signature: u64) -> Strip {
+    if !want.rough {
+        return soften(px, want.strip, want.blur, signature);
+    }
+    // Made smaller before it is blurred, not after. It looks the same and takes
+    // only a small part of the time.
+    let (w, h) = (want.strip.w as usize, want.strip.h as usize);
+    let (sw, sh) = ((w / ROUGH).max(1), (h / ROUGH).max(1));
+    let mut small = Vec::with_capacity(sw * sh * 4);
+    for i in 0..sw * sh {
+        let (x, y) = (i % sw * ROUGH, i / sw * ROUGH);
+        for c in 0..4 {
+            let row = |y: usize| (x..x + ROUGH).map(|x| px[(y.min(h - 1) * w + x.min(w - 1)) * 4 + c] as usize).sum::<usize>();
+            small.push(((y..y + ROUGH).map(row).sum::<usize>() / (ROUGH * ROUGH)) as u8);
+        }
+    }
+    let area = Area { w: sw as i32, h: sh as i32, ..want.strip };
+    Strip { area: want.strip, clean: Vec::new(), ..soften(small, area, want.blur / ROUGH as f32, signature) }
+}
+
+/// A part of a picture.
+fn cut(px: &[u8], all: Area, part: Area) -> Vec<u8> {
+    let row = |y: i32| ((y - all.y) * all.w + part.x - all.x) as usize * 4;
+    (part.y..part.y + part.h).flat_map(|y| &px[row(y)..][..part.w as usize * 4]).copied().collect()
 }
 
 /// Uses a given picture as if it were the wallpaper (for the preview).
 pub fn from_file(path: &str, want: &Wanted) -> Result<Strip> {
     let mut px = vec![0u8; (want.strip.w * want.strip.h * 4) as usize];
     draw_picture(&mut px, want, path, Fit::Fill)?;
-    Ok(soften(px, want.strip, want.blur, 1))
+    Ok(finish(px, want, 1))
 }
 
 /// Adds the blurred copy. `blur` is in pixels.
@@ -420,6 +446,28 @@ mod tests {
         assert_eq!(at(Fit::Stretch, (100, 100)), MON);
         assert_eq!(at(Fit::Center, (100, 100)), Area { x: 910, y: 550, w: 100, h: 100 });
         assert_eq!(at(Fit::Span, (3840, 1200)), desk);
+    }
+
+    #[test]
+    fn a_rough_copy_is_small_and_keeps_its_colours() {
+        let want = Wanted { monitor: MON, desktop: MON, strip: Area { x: 0, y: 0, w: 321, h: 202 }, blur: 60.0, rough: true };
+        let s = finish([40u8, 80, 160, 255].repeat(321 * 202), &want, 5);
+        assert_eq!((s.area, s.soft_size, s.clean.len(), s.signature), (want.strip, (40, 25), 0, 5));
+        assert_eq!(s.soft.len(), 40 * 25 * 4);
+        assert!(s.soft.chunks_exact(4).all(|p| p == [40, 80, 160, 255]));
+    }
+
+    #[test]
+    fn a_part_is_cut_from_the_right_place() {
+        let (a, b) = (Area { x: -10, y: 20, w: 8, h: 4 }, Area { x: -4, y: 22, w: 9, h: 7 });
+        let all = a.with(b);
+        assert_eq!(all, Area { x: -10, y: 20, w: 15, h: 9 });
+        assert_eq!((all.with(a), all.with(b)), (all, all));
+        // Each pixel carries its place on the screen.
+        let dots = |on: Area| -> Vec<u8> { (on.y..on.y + on.h).flat_map(|y| (on.x..on.x + on.w).flat_map(move |x| [(x + 100) as u8, y as u8, 7, 255])).collect() };
+        for part in [a, b, all] {
+            assert_eq!(cut(&dots(all), all, part), dots(part));
+        }
     }
 
     #[test]

@@ -2,9 +2,9 @@
 
 # Glass Dock
 
-Makes Windows 11 look and work like a MacBook. A dock of liquid glass takes the place of the taskbar, a clear menu bar at the top shows Wi-Fi, battery and time, and the Start menu keeps the layout you know from Windows, but in glass. Icons swell under the cursor and hop when an app starts, and windows pour into the dock when you minimise them. Control Centre, Wi-Fi list, search, calendar and notifications come in the same glass, and everything can be adjusted in the Glass Dock app.
+Makes Windows 11 look and work like a MacBook. A dock of liquid glass takes the place of the taskbar, a clear menu bar at the top shows Wi-Fi, battery and time, and the Start menu keeps the layout you know from Windows, but in glass. A clock of the same glass can lie on your wallpaper. Icons swell under the cursor and hop when an app starts, and windows pour into the dock when you minimise them. Control Centre, Wi-Fi list, search, calendar and notifications come in the same glass, and everything can be adjusted in the Glass Dock app.
 
-![The Start menu, the menu bar and the dock](Preview.png)
+![The Start menu, the menu bar, the clock and the dock](Preview.png)
 
 *Drawn with made-up data.*
 
@@ -16,11 +16,12 @@ Double-click `GlassDock.exe`. The Windows taskbar slides away, and the menu bar 
 
 | | |
 |---|---|
-| **Appearance** | Light or dark mode, accent colour, how clear or frosted the dock's glass is, Mac-style icons |
+| **Appearance** | Light or dark mode, accent colour, how clear or frosted the glass of the dock and the clock is, Mac-style icons |
 | **Dock** | Size, magnification, space between icons, when it hides, genie effect, hopping icons, window previews, Trash |
 | **Apps in the Dock** | Add, remove and sort apps. Type to search for one. |
 | **Menu Bar** | From fully clear to frosted, and what is shown in it: menus, sound, battery, percentage, Wi-Fi, search, Control Centre, arrow, day and date |
 | **Start Menu** | Windows key, how many pinned apps are side by side, recent files |
+| **Clock** | Switch the clock on the desktop on or off, its size, 12 or 24 hours, date, lock its place |
 | **General** | Start with Windows, replace the taskbar, list Glass Dock with your apps, reset, quit |
 
 It also works without a mouse: the arrow keys change the page, Tab and Enter choose, Left and Right move a slider, and Ctrl + W closes the window.
@@ -63,7 +64,9 @@ It also works without a mouse: the arrow keys change the page, Tab and Enter cho
 
 Arrow keys, Tab and Enter work as well. Escape, the Windows key or a click beside it closes it. Shortcuts such as Windows + E still work, and Ctrl + Esc still opens Windows' own Start menu.
 
-**It hides by itself** when a window fills the screen or is snapped to a side. Move the cursor to the lower edge to bring it back. The menu bar stays, and only makes room for full-screen videos and presentations. There, keep the cursor at the upper or lower edge for half a second. With *Hide the dock* in the settings you can also choose *Never* or *Always*.
+**The clock** lies on the wallpaper, behind all windows. Press **Windows + D** to see it at any time. Drag it wherever you like. Right-click it to lock its place, to hide it, or for its settings, where you can switch it on again. When the minute changes, only the digits that differ rise into place.
+
+**The dock hides by itself** when a window fills the screen or is snapped to a side. Move the cursor to the lower edge to bring it back. The menu bar stays, and only makes room for full-screen videos and presentations. There, keep the cursor at the upper or lower edge for half a second. With *Hide the dock* in the settings you can also choose *Never* or *Always*.
 
 **In the Wi-Fi list**, one click joins a network this PC already knows. For a new one the dock opens Windows' own list, so your passwords never pass through the dock. Windows only tells apps which networks are nearby while **Location** is switched on; without it, the dock shows the network in use and a button to Windows' list.
 
@@ -78,6 +81,7 @@ Measured with an optimised build on a 14-thread laptop at 1920 x 1200, 60 Hz, pl
 | | |
 |---|---|
 | Processor, nothing happening | 0.0% of the PC, over 10 seconds on the desktop and 6 hidden under an app |
+| Processor, each time the wallpaper changes | about 0.2 seconds of one thread, as the glass needs the new picture. With a slide show that changes every minute, that is 0.02% of the PC on average. |
 | Processor, cursor moving over the dock without a pause | 0.5% of the PC |
 | Processor, dragging a slider in the settings while the dock changes its size | 1.3% of the PC |
 | Processor, opening and closing panels without a pause | 0.4 to 1.1% of the PC, and 2.4% for the Start menu |
@@ -100,6 +104,7 @@ It draws only while something moves. In between it sleeps, and Windows wakes it 
 - *Light* and *Dark* switch the mode of Windows and its apps too.
 - The dock reads notifications only while the panel is open, and never stores them.
 - *Recommended* is Windows' own list of recent files, without programs, files in the network and files that are gone. Turn it off under **Start Menu**; if it is off in Windows, it is empty here too.
+- The soft shadow around the clock also catches clicks.
 - It lives on the main screen only.
 - Badges and flashing icons, such as a count of unread messages, are not shown.
 - It never goes online itself. Settings are kept in the registry under `HKEY_CURRENT_USER\Software\GlassDock`.
@@ -122,7 +127,7 @@ To see the dock on any picture without starting it:
 cargo run --release --example preview -- out.png "file&notes" C:\path\to\picture.jpg
 ```
 
-Other scenes are `app-look`, `start`, `search`, `control` and more; `examples/preview.rs` lists them all.
+Other scenes are `app-look`, `clock`, `start`, `search`, `control` and more; `examples/preview.rs` lists them all.
 
 A build without `--release` is a trial copy: it has its own settings and leaves the taskbar alone, so it can run next to the real dock.
 
@@ -137,6 +142,7 @@ A build without `--release` is a trial copy: it has its own settings and leaves 
 | `src/dock.rs` | The dock itself: layout, clicks, dragging and drawing |
 | `src/bar.rs`, `src/menus.rs` | The menu bar, and what is in its menus |
 | `src/start.rs` | The Start menu: its layout, mouse and keys |
+| `src/clock.rs` | The clock on the desktop: sizes, spacing and the change of digits |
 | `src/user.rs` | Your name, your picture and the recent files |
 | `src/prefs.rs` | The pages of the settings window: add a line here to add a setting |
 | `src/app.rs` | The settings window itself: its frame, scrolling, mouse and keys |

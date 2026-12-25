@@ -1,6 +1,7 @@
 //! What the dock remembers, kept in the user's registry.
 
 use crate::apps::{self, Pin};
+use crate::clock::WHOLE;
 use crate::registry::*;
 use crate::taskbar::KEY;
 
@@ -39,10 +40,15 @@ pub enum Switch {
     Listed,
     /// The Start menu shows the files opened lately.
     Recent,
+    /// Shows a clock on the desktop.
+    Clock,
+    ClockDate,
+    /// It cannot be dragged.
+    ClockLock,
 }
 
 /// The name in the registry, and what holds at first.
-const SWITCHES: [(&str, bool); 19] = [
+const SWITCHES: [(&str, bool); 22] = [
     ("Tiles", true),
     ("Genie", true),
     ("Hop", true),
@@ -62,6 +68,9 @@ const SWITCHES: [(&str, bool); 19] = [
     ("ReplaceTaskbar", !crate::TRIAL),
     ("StartMenu", !crate::TRIAL),
     ("StartRecent", true),
+    ("Clock", true),
+    ("ClockDate", true),
+    ("ClockLocked", false),
 ];
 
 /// What has a value. In the same order as `NUMBERS`.
@@ -83,10 +92,17 @@ pub enum Number {
     Columns,
     /// One of `ui::ACCENTS`.
     Accent,
+    /// Of the clock on the desktop: small, medium or large.
+    ClockSize,
+    /// 0 = like Windows, 1 = 12 hours, 2 = 24 hours.
+    ClockTime,
+    /// Where it is, as in `clock::Form`.
+    ClockX,
+    ClockY,
 }
 
 /// The name in the registry, what holds at first, the least and the most.
-const NUMBERS: [(&str, u32, u32, u32); 8] = [
+const NUMBERS: [(&str, u32, u32, u32); 12] = [
     ("IconSize", 37, 24, 64),
     ("MagnifyBy", 80, 0, 120),
     ("Gap", 7, 2, 16),
@@ -95,6 +111,10 @@ const NUMBERS: [(&str, u32, u32, u32); 8] = [
     ("Hide", 1, 0, 2),
     ("StartColumns", 6, 5, 8),
     ("Accent", 0, 0, 7),
+    ("ClockSize", 0, 0, 2),
+    ("ClockTime", 0, 0, 2),
+    ("ClockX", WHOLE, 0, WHOLE),
+    ("ClockY", 0, 0, WHOLE),
 ];
 
 impl Number {
@@ -232,6 +252,8 @@ mod tests {
         assert_eq!(SWITCHES[Switch::Listed as usize].0, "StartMenu");
         assert_eq!(SWITCHES[Switch::Recent as usize].0, "StartRecent");
         assert_eq!(SWITCHES[Switch::Control as usize].0, "BarControl");
+        assert_eq!(SWITCHES[Switch::ClockLock as usize].0, "ClockLocked");
+        assert_eq!(NUMBERS[Number::ClockY as usize].0, "ClockY");
         assert_eq!(NUMBERS[Number::Accent as usize].0, "Accent");
         assert_eq!(NUMBERS[Number::Hide as usize].0, "Hide");
         for (name, first, least, most) in NUMBERS {

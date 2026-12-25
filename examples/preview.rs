@@ -3,9 +3,9 @@
 //!     cargo run --release --example preview -- out.png scene[,scene...] [wallpaper.jpg]
 //!
 //! Scenes: rest, wave, menu, dock, control, wifi, sound, notes, search, ask,
-//! start, all, find, and logo, app, file, edit, view, window for the menu bar. The
-//! settings window is app-look, app-dock, app-apps, app-bar, app-start and
-//! app-general; "app-bar:200" is scrolled down.
+//! start, all, find, clock, turn (its digits change), and logo, app, file, edit, view, window for the menu bar. The
+//! settings window is app-look, app-dock, app-apps, app-bar, app-start, app-clock
+//! and app-general; "app-bar:200" is scrolled down.
 //! "file&notes" shows two panels at once, and with a "+" at the end a scene is
 //! drawn in light mode. Everything on the panels is made up.
 
@@ -73,7 +73,7 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
     settings.reset();
     settings.set(Number::Icon, 30);
     let none = HWND::default;
-    let mut dock = Dock::new(Handles { hub: none(), show: none(), touch: none(), panel: none(), bar: none(), start: none(), app: none() }, None, settings.clone())?;
+    let mut dock = Dock::new(Handles { hub: none(), show: none(), touch: none(), panel: none(), bar: none(), start: none(), clock: none(), app: none() }, None, settings.clone())?;
     let metrics = Metrics::new(1.25, MONITOR, 1200, &settings);
     dock.dark = !light;
     dock.fit(metrics);
@@ -152,6 +152,7 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
     let mut panels = Vec::new();
     let mut open = false;
     let mut app = None;
+    let mut desk = None;
     for part in scene.split('&') {
         if let Some(page) = part.strip_prefix("app-") {
             let (page, down) = page.split_once(':').unwrap_or((page, "0"));
@@ -160,6 +161,7 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
                 "apps" => Section::Apps,
                 "bar" => Section::Bar,
                 "start" => Section::Start,
+                "clock" => Section::Clock,
                 "general" => Section::General,
                 _ => Section::Look,
             };
@@ -183,6 +185,14 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
                     icon: icon.as_ref().and_then(|i| gfx.picture(i.size, i.size, &i.px, true).ok()),
                 }).collect();
                 start.pretend(gfx, screen.clone(), look, if part == "find" { "no" } else { "" }, part == "all", (part == "start").then_some(2));
+                continue;
+            }
+            "clock" => {
+                desk = Some(dock.pretend_clock("9:41", None));
+                continue;
+            }
+            "turn" => {
+                desk = Some(dock.pretend_clock("10:00", Some(("9:59", 0.3))));
                 continue;
             }
             "search" => {
@@ -211,6 +221,11 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
         panels.push(dock.pretend_panel(kind, owner, from, screen.clone(), hot)?);
         run(&mut dock, 0.0);
         (0..60).for_each(|_| dock.bar().step(1.0 / 60.0));
+    }
+    if let Some(on) = desk {
+        let (target, read) = dock.gfx().hidden(on.w as u32, on.h as u32)?;
+        dock.draw_clock(&target);
+        lay(&mut image, &read(dock.gfx())?, on.w, (on.x, on.y));
     }
     let on = dock.bar().area();
     let (target, read) = dock.gfx().hidden(on.w as u32, on.h as u32)?;

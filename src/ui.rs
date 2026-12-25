@@ -266,7 +266,7 @@ impl Texts {
         if let Some(p) = self.0.get(&key) {
             return Ok(p.clone());
         }
-        let picture = gfx.lines(text, Font { size: size * u, weight, symbols }, max, lines)?;
+        let picture = gfx.lines(text, Font { size: size * u, weight, symbols, large: false }, max, lines)?;
         self.0.insert(key, picture.clone());
         Ok(picture)
     }

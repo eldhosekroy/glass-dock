@@ -16,11 +16,12 @@ pub enum Section {
     Apps,
     Bar,
     Start,
+    Clock,
     General,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [Section::Look, Section::Dock, Section::Apps, Section::Bar, Section::Start, Section::General];
+    pub const ALL: [Section; 7] = [Section::Look, Section::Dock, Section::Apps, Section::Bar, Section::Start, Section::Clock, Section::General];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -29,6 +30,7 @@ impl Section {
             Section::Apps => "Apps in the Dock",
             Section::Bar => "Menu Bar",
             Section::Start => "Start Menu",
+            Section::Clock => "Clock",
             Section::General => "General",
         }
     }
@@ -41,6 +43,7 @@ impl Section {
             Section::Apps => ("\u{E71D}", [0.62, 0.35, 0.92, 1.0]),
             Section::Bar => ("\u{E700}", [0.20, 0.66, 0.90, 1.0]),
             Section::Start => ("\u{E80A}", [0.96, 0.55, 0.16, 1.0]),
+            Section::Clock => ("\u{E823}", [0.19, 0.70, 0.40, 1.0]),
             Section::General => ("\u{E713}", [0.50, 0.51, 0.55, 1.0]),
         }
     }
@@ -217,6 +220,7 @@ pub fn main(k: Kit, m: &mut Motions, state: &State, facts: &Facts, (l, r): (f32,
         Section::Apps => p.apps(state)?,
         Section::Bar => p.bar()?,
         Section::Start => p.start()?,
+        Section::Clock => p.clock()?,
         Section::General => p.general(state)?,
     }
     let (w, h) = (r, p.y + 6.0 * p.k.u);
@@ -232,7 +236,7 @@ impl Maker<'_, '_> {
         self.modes()?;
         self.accents()?;
         let icons = self.flip("Mac-style icons", "Puts every icon on the same rounded tile.", Switch::Tiles);
-        let glass = line("Glass of the dock", "", Control::Slider(Number::Glass, ["Clear", "Frosted"]));
+        let glass = line("Glass", "Of the dock and the clock", Control::Slider(Number::Glass, ["Clear", "Frosted"]));
         self.card(&[glass, icons])
     }
 
@@ -284,6 +288,23 @@ impl Maker<'_, '_> {
             self.flip("Show recent files", "The files you opened last, below the pinned apps.", Switch::Recent),
         ])?;
         self.card(&[line("Pin an app, or take it away", "Do this in the Start menu itself.", Control::Text("Right-click the app"))])
+    }
+
+    fn clock(&mut self) -> Result<()> {
+        let show = self.flip("Show a clock on the desktop", "It lies on your wallpaper, behind all windows.", Switch::Clock);
+        self.card(&[show])?;
+        if !self.facts.settings.is(Switch::Clock) {
+            return Ok(());
+        }
+        self.card(&[
+            line("Size", "", Control::Choice(Number::ClockSize, &["Small", "Medium", "Large"])),
+            line("Time", "", Control::Choice(Number::ClockTime, &["Like Windows", "12 hours", "24 hours"])),
+            self.flip("Date", "", Switch::ClockDate),
+        ])?;
+        self.card(&[
+            line("Move it", "", Control::Text("Drag it on the desktop")),
+            self.flip("Lock its place", "Then it cannot be moved by accident.", Switch::ClockLock),
+        ])
     }
 
     fn general(&mut self, state: &State) -> Result<()> {

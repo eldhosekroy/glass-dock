@@ -3,6 +3,7 @@ pub mod apps;
 pub mod art;
 pub mod bar;
 pub mod calendar;
+pub mod clock;
 pub mod dock;
 pub mod genie;
 pub mod gfx;

@@ -43,6 +43,24 @@ pub fn clock() -> [String; 3] {
     [date_text(&now, "ddd"), date_text(&now, "d MMM"), time_text(&now)]
 }
 
+/// Time and date for the clock on the desktop. `hours` is 0 for what is set in
+/// Windows, 1 for 12 and 2 for 24.
+pub fn desk_clock(hours: u32) -> (String, String) {
+    let now = unsafe { GetLocalTime() };
+    (short_time(now.wHour, now.wMinute, hours == 2 || hours == 0 && has_24_hours()), date_text(&now, "dddd, d MMMM"))
+}
+
+/// Without "AM" and "PM", as on the lock screen of a Mac.
+fn short_time(hour: u16, minute: u16, all: bool) -> String {
+    if all { format!("{hour:02}:{minute:02}") } else { format!("{}:{minute:02}", (hour + 11) % 12 + 1) }
+}
+
+fn has_24_hours() -> bool {
+    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_ITIME};
+    let mut buf = [0u16; 4];
+    unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_ITIME, Some(&mut buf)) > 0 && buf[0] == b'1' as u16 }
+}
+
 /// For the label above the clock.
 pub fn full_date() -> String {
     date_text(&unsafe { GetLocalTime() }, "dddd d MMMM yyyy")
@@ -259,6 +277,13 @@ impl IMMNotificationClient_Impl for DeviceWatcher_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_times_read_correctly() {
+        for (h, m, all, half) in [(0, 5, "00:05", "12:05"), (9, 0, "09:00", "9:00"), (12, 30, "12:30", "12:30"), (23, 59, "23:59", "11:59")] {
+            assert_eq!((short_time(h, m, true).as_str(), short_time(h, m, false).as_str()), (all, half));
+        }
+    }
 
     #[test]
     fn the_clock_is_never_late() {

@@ -166,7 +166,10 @@ impl Dock {
                     self.wave_on.to = 1.0;
                 }
             }
-            Number::Glass => self.show_dock(),
+            Number::Glass => {
+                self.face.touch();
+                self.show_dock();
+            }
             Number::Bar => self.update_bar(),
             Number::Hide => {
                 self.arrange();
@@ -175,7 +178,9 @@ impl Dock {
                 self.show_dock();
             }
             Number::Columns => self.shape_start(),
-            Number::Accent => {}
+            Number::Accent | Number::ClockX | Number::ClockY => {}
+            Number::ClockSize => self.change_clock(),
+            Number::ClockTime => self.fit_clock(),
         }
         self.app.touch();
     }
@@ -214,6 +219,8 @@ impl Dock {
                 self.shape_start();
                 self.fetch_files();
             }
+            Switch::Clock | Switch::ClockDate => self.change_clock(),
+            Switch::ClockLock => self.fit_clock(),
             Switch::Genie | Switch::Hop | Switch::Previews => {}
             _ => self.update_bar(),
         }
@@ -254,6 +261,7 @@ impl Dock {
         self.shape_start();
         self.fetch_files();
         self.arrange();
+        self.change_clock();
         self.update_bar();
         self.show_dock();
     }

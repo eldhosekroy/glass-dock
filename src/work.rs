@@ -24,6 +24,8 @@ pub enum From {
     Bar,
     Start,
     App,
+    /// The clock on the desktop.
+    Clock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,10 @@ pub enum Event {
     /// The wallpaper may have changed.
     Wallpaper,
     Backdrop(u32, Loaded),
+    /// The part of it behind the clock on the desktop.
+    ClockBack(u32, Strip),
+    /// The desktop went above all windows, or back below them.
+    Order,
     /// Explorer started again and with it the taskbar.
     Explorer,
     /// The Windows taskbar came back by itself.
