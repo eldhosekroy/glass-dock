@@ -55,3 +55,10 @@ pub fn delete(key: &str, name: &str) {
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()));
     }
 }
+
+/// Deletes an empty key.
+pub fn delete_key(key: &str) {
+    unsafe {
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(key));
+    }
+}

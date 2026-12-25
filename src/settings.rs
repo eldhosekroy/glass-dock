@@ -52,13 +52,37 @@ fn startup_line() -> String {
 
 /// Whether Windows starts this copy of the dock at sign-in.
 pub fn starts_with_windows() -> bool {
-    read_text(RUN_KEY, RUN_NAME).is_some_and(|line| line.eq_ignore_ascii_case(&startup_line()))
+    starts_from(RUN_KEY)
 }
 
 pub fn set_start_with_windows(on: bool) {
+    set_start_from(RUN_KEY, on);
+}
+
+fn starts_from(key: &str) -> bool {
+    read_text(key, RUN_NAME).is_some_and(|line| line.eq_ignore_ascii_case(&startup_line()))
+}
+
+fn set_start_from(key: &str, on: bool) {
     if on {
-        write_text(RUN_KEY, RUN_NAME, &startup_line());
+        write_text(key, RUN_NAME, &startup_line());
     } else {
-        delete(RUN_KEY, RUN_NAME);
+        delete(key, RUN_NAME);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_startup_switch_writes_and_removes_its_entry() {
+        // A key of its own, so the real startup list is never touched.
+        const TEST_KEY: &str = r"Software\GlassDockTest";
+        set_start_from(TEST_KEY, true);
+        assert!(starts_from(TEST_KEY));
+        set_start_from(TEST_KEY, false);
+        assert!(!starts_from(TEST_KEY));
+        delete_key(TEST_KEY);
     }
 }
