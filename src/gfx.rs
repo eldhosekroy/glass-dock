@@ -1,0 +1,580 @@
+//! Drawing with the graphics chip: Direct3D for the dock, Direct2D for text.
+//! Windows puts the result on screen itself (DirectComposition), see-through
+//! where nothing was drawn.
+
+use std::mem::size_of;
+use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+
+macro_rules! shader {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso"))
+    };
+}
+
+pub type Color = [f32; 4];
+
+pub const WHITE: Color = [1.0; 4];
+
+pub fn alpha(c: Color, a: f32) -> Color {
+    [c[0], c[1], c[2], c[3] * a]
+}
+
+/// A rectangle in pixels, by its edges.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub l: f32,
+    pub t: f32,
+    pub r: f32,
+    pub b: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { l: x, t: y, r: x + w, b: y + h }
+    }
+    pub fn around(cx: f32, cy: f32, w: f32, h: f32) -> Rect {
+        Rect::new(cx - w / 2.0, cy - h / 2.0, w, h)
+    }
+    pub fn w(&self) -> f32 {
+        self.r - self.l
+    }
+    pub fn h(&self) -> f32 {
+        self.b - self.t
+    }
+    pub fn cx(&self) -> f32 {
+        (self.l + self.r) / 2.0
+    }
+    pub fn cy(&self) -> f32 {
+        (self.t + self.b) / 2.0
+    }
+    pub fn grow(&self, by: f32) -> Rect {
+        Rect { l: self.l - by, t: self.t - by, r: self.r + by, b: self.b + by }
+    }
+    pub fn has(&self, x: f32, y: f32) -> bool {
+        x >= self.l && x < self.r && y >= self.t && y < self.b
+    }
+    pub fn moved(&self, x: f32, y: f32) -> Rect {
+        Rect { l: self.l + x, t: self.t + y, r: self.r + x, b: self.b + y }
+    }
+    /// Whole pixels, so that text stays sharp.
+    pub fn snapped(&self) -> Rect {
+        Rect::new(self.l.round(), self.t.round(), self.w(), self.h())
+    }
+    fn shape(&self) -> [f32; 4] {
+        [self.cx(), self.cy(), self.w() / 2.0, self.h() / 2.0]
+    }
+}
+
+/// What the shaders are told for each thing they draw. Same order as in dock.hlsl.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Quad {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    color: [f32; 4],
+    shape: [f32; 4],
+    a: [f32; 4],
+    b: [f32; 4],
+    scene: [f32; 4],
+    view: [f32; 4],
+}
+
+pub struct Gfx {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    dxgi: IDXGIDevice3,
+    factory: IDXGIFactory2,
+    comp: IDCompositionDevice,
+    d2d: ID2D1DeviceContext,
+    dwrite: IDWriteFactory,
+    quad: ID3D11VertexShader,
+    pour: ID3D11VertexShader,
+    glass: ID3D11PixelShader,
+    sprite: ID3D11PixelShader,
+    plain: ID3D11PixelShader,
+    poured: ID3D11PixelShader,
+    constants: ID3D11Buffer,
+}
+
+/// A picture on the graphics chip.
+#[derive(Clone)]
+pub struct Picture {
+    view: ID3D11ShaderResourceView,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Something to draw on.
+pub struct Target {
+    rtv: ID3D11RenderTargetView,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// The visible contents of a window.
+pub struct Surface {
+    swap: IDXGISwapChain1,
+    target: Option<Target>,
+    _shown: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Font {
+    pub size: f32,
+    pub weight: i32,
+    pub symbols: bool,
+}
+
+const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+const ONE_SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+
+impl Gfx {
+    pub fn new() -> Result<Gfx> {
+        unsafe {
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                | D3D11_CREATE_DEVICE_SINGLETHREADED
+                | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+            let (mut device, mut ctx) = (None, None);
+            let mut create = |kind| {
+                D3D11CreateDevice(
+                    None, kind, HMODULE::default(), flags, Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0]),
+                    D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx),
+                )
+            };
+            // Without a working graphics driver, Windows can draw on the processor.
+            create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))?;
+            let (device, ctx) = (device.unwrap(), ctx.unwrap());
+            let dxgi: IDXGIDevice3 = device.cast()?;
+            dxgi.SetMaximumFrameLatency(1)?;
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let d2d = D2D1CreateDevice(&dxgi, None)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            let vertex = |code: &[u8]| {
+                let mut s = None;
+                device.CreateVertexShader(code, None, Some(&mut s)).map(|_| s.unwrap())
+            };
+            let pixel = |code: &[u8]| {
+                let mut s = None;
+                device.CreatePixelShader(code, None, Some(&mut s)).map(|_| s.unwrap())
+            };
+            let sampler = |address, border| {
+                let desc = D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: address,
+                    AddressV: address,
+                    AddressW: address,
+                    BorderColor: border,
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                };
+                let mut s = None;
+                device.CreateSamplerState(&desc, Some(&mut s)).map(|_| s)
+            };
+            let samplers = [
+                sampler(D3D11_TEXTURE_ADDRESS_CLAMP, [0.0; 4])?,
+                sampler(D3D11_TEXTURE_ADDRESS_BORDER, [0.0; 4])?,
+            ];
+
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: size_of::<Quad>() as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let mut constants = None;
+            device.CreateBuffer(&desc, None, Some(&mut constants))?;
+
+            let mut blend = D3D11_BLEND_DESC::default();
+            blend.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut state = None;
+            device.CreateBlendState(&blend, Some(&mut state))?;
+
+            // These never change, so they are set once.
+            ctx.VSSetConstantBuffers(0, Some(&[constants.clone()]));
+            ctx.PSSetConstantBuffers(0, Some(&[constants.clone()]));
+            ctx.PSSetSamplers(0, Some(&samplers));
+            ctx.OMSetBlendState(state.as_ref(), None, u32::MAX);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            let mut raster = None;
+            let no_cull = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            device.CreateRasterizerState(&no_cull, Some(&mut raster))?;
+            ctx.RSSetState(raster.as_ref());
+
+            Ok(Gfx {
+                quad: vertex(shader!("quad"))?,
+                pour: vertex(shader!("pour"))?,
+                glass: pixel(shader!("glass"))?,
+                sprite: pixel(shader!("sprite"))?,
+                plain: pixel(shader!("plain"))?,
+                poured: pixel(shader!("poured"))?,
+                constants: constants.unwrap(),
+                device,
+                ctx,
+                dxgi,
+                factory,
+                comp,
+                d2d,
+                dwrite,
+            })
+        }
+    }
+
+    /// Gives a window see-through contents of this size.
+    pub fn surface(&self, window: HWND, w: u32, h: u32) -> Result<Surface> {
+        unsafe {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w.max(1),
+                Height: h.max(1),
+                Format: FORMAT,
+                SampleDesc: ONE_SAMPLE,
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                ..Default::default()
+            };
+            let swap = self.factory.CreateSwapChainForComposition(&self.device, &desc, None)?;
+            let shown = self.comp.CreateTargetForHwnd(window, true)?;
+            let visual = self.comp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            shown.SetRoot(&visual)?;
+            self.comp.Commit()?;
+            let mut surface = Surface { swap, target: None, _shown: shown, _visual: visual };
+            surface.target = Some(self.back_buffer(&surface.swap, desc.Width, desc.Height)?);
+            Ok(surface)
+        }
+    }
+
+    pub fn resize(&self, surface: &mut Surface, w: u32, h: u32) -> Result<()> {
+        let (w, h) = (w.max(1), h.max(1));
+        if surface.target.as_ref().is_some_and(|t| (t.w, t.h) == (w, h)) {
+            return Ok(());
+        }
+        unsafe {
+            surface.target = None;
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.Flush();
+            surface.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            surface.target = Some(self.back_buffer(&surface.swap, w, h)?);
+        }
+        Ok(())
+    }
+
+    unsafe fn back_buffer(&self, swap: &IDXGISwapChain1, w: u32, h: u32) -> Result<Target> {
+        let texture: ID3D11Texture2D = swap.GetBuffer(0)?;
+        let mut rtv = None;
+        self.device.CreateRenderTargetView(&texture, None, Some(&mut rtv))?;
+        Ok(Target { rtv: rtv.unwrap(), w, h })
+    }
+
+    unsafe fn texture(&self, w: u32, h: u32, mips: u32, bind: D3D11_BIND_FLAG, extra: D3D11_RESOURCE_MISC_FLAG) -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: mips,
+            ArraySize: 1,
+            Format: FORMAT,
+            SampleDesc: ONE_SAMPLE,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: extra.0 as u32,
+        };
+        let mut texture = None;
+        self.device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+        Ok(texture.unwrap())
+    }
+
+    unsafe fn view(&self, texture: &ID3D11Texture2D, w: u32, h: u32) -> Result<Picture> {
+        let mut view = None;
+        self.device.CreateShaderResourceView(texture, None, Some(&mut view))?;
+        Ok(Picture { view: view.unwrap(), w: w as f32, h: h as f32 })
+    }
+
+    /// Uploads a picture (B, G, R, A, multiplied by alpha). `scales` keeps smaller
+    /// copies too, so that it stays smooth at any size.
+    pub fn picture(&self, w: u32, h: u32, px: &[u8], scales: bool) -> Result<Picture> {
+        assert_eq!(px.len(), (w * h * 4) as usize);
+        unsafe {
+            let texture = if scales {
+                self.texture(w, h, 0, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_GENERATE_MIPS)?
+            } else {
+                self.texture(w, h, 1, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_FLAG(0))?
+            };
+            self.ctx.UpdateSubresource(&texture, 0, None, px.as_ptr() as _, w * 4, 0);
+            let picture = self.view(&texture, w, h)?;
+            if scales {
+                self.ctx.GenerateMips(&picture.view);
+            }
+            Ok(picture)
+        }
+    }
+
+    /// Makes a picture with Direct2D.
+    pub fn paint(&self, w: u32, h: u32, scales: bool, draw: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<Picture> {
+        unsafe {
+            let (mips, extra) = if scales { (0, D3D11_RESOURCE_MISC_GENERATE_MIPS) } else { (1, D3D11_RESOURCE_MISC_FLAG(0)) };
+            let texture = self.texture(w, h, mips, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, extra)?;
+            // Direct2D wants a texture without smaller copies, so it gets its own.
+            let canvas = if scales { self.texture(w, h, 1, D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG(0))? } else { texture.clone() };
+            let bitmap = self.d2d.CreateBitmapFromDxgiSurface(&canvas.cast::<IDXGISurface>()?, None)?;
+            self.d2d.SetTarget(&bitmap);
+            self.d2d.BeginDraw();
+            self.d2d.Clear(None);
+            let drawn = draw(&self.d2d);
+            let ended = self.d2d.EndDraw(None, None);
+            self.d2d.SetTarget(None);
+            drawn.and(ended)?;
+            if scales {
+                self.ctx.CopySubresourceRegion(&texture, 0, 0, 0, 0, &canvas, 0, None);
+            }
+            let picture = self.view(&texture, w, h)?;
+            if scales {
+                self.ctx.GenerateMips(&picture.view);
+            }
+            Ok(picture)
+        }
+    }
+
+    fn layout(&self, text: &str, font: Font, max: f32) -> Result<(IDWriteTextLayout, u32, u32)> {
+        unsafe {
+            let family: PCWSTR = if font.symbols { w!("Segoe Fluent Icons") } else { w!("Segoe UI Variable Text") };
+            let format = self.dwrite.CreateTextFormat(
+                family, None, DWRITE_FONT_WEIGHT(font.weight), DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, font.size, w!(""),
+            )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let dots = self.dwrite.CreateEllipsisTrimmingSign(&format)?;
+            let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+            format.SetTrimming(&trim, &dots)?;
+            let layout = self.dwrite.CreateTextLayout(HSTRING::from(text).as_wide(), &format, max, 1000.0)?;
+            let mut size = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut size)?;
+            let (w, h) = (size.width.min(max).ceil() as u32 + 2, size.height.ceil() as u32);
+            Ok((layout, w.max(1), h.max(1)))
+        }
+    }
+
+    /// White text on nothing, cut off with dots beyond `max` pixels. The colour is
+    /// chosen when it is drawn.
+    pub fn text(&self, text: &str, font: Font, max: f32) -> Result<Picture> {
+        let (layout, w, h) = self.layout(text, font, max)?;
+        self.paint(w, h, false, |d| unsafe {
+            let brush = d.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
+            d.DrawTextLayout(D2D_POINT_2F { x: 1.0, y: 0.0 }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            Ok(())
+        })
+    }
+
+    /// Something to draw on that is not shown, and what was drawn there.
+    pub fn hidden(&self, w: u32, h: u32) -> Result<(Target, impl Fn(&Gfx) -> Result<Vec<u8>>)> {
+        unsafe {
+            let texture = self.texture(w, h, 1, D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG(0))?;
+            let mut rtv = None;
+            self.device.CreateRenderTargetView(&texture, None, Some(&mut rtv))?;
+            let read = move |gfx: &Gfx| {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                (desc.Usage, desc.BindFlags, desc.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+                let mut copy = None;
+                gfx.device.CreateTexture2D(&desc, None, Some(&mut copy))?;
+                let copy = copy.unwrap();
+                gfx.ctx.CopyResource(&copy, &texture);
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                gfx.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+                let mut px = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h as usize {
+                    let row = (map.pData as *const u8).add(y * map.RowPitch as usize);
+                    px.extend_from_slice(std::slice::from_raw_parts(row, w as usize * 4));
+                }
+                gfx.ctx.Unmap(&copy, 0);
+                Ok(px)
+            };
+            Ok((Target { rtv: rtv.unwrap(), w, h }, read))
+        }
+    }
+
+    /// Hands back memory that is only needed while drawing.
+    pub fn trim(&self) {
+        unsafe {
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.Flush();
+            self.dxgi.Trim();
+        }
+    }
+
+    /// Starts a new image. `unit` is the number of pixels per unit of length.
+    pub fn frame<'a>(&'a self, target: &Target, unit: f32) -> Frame<'a> {
+        unsafe {
+            self.ctx.OMSetRenderTargets(Some(&[Some(target.rtv.clone())]), None);
+            let port = D3D11_VIEWPORT { Width: target.w as f32, Height: target.h as f32, MaxDepth: 1.0, ..Default::default() };
+            self.ctx.RSSetViewports(Some(&[port]));
+            self.ctx.ClearRenderTargetView(&target.rtv, &[0.0; 4]);
+        }
+        Frame { gfx: self, unit, view: [2.0 / target.w as f32, 2.0 / target.h as f32, unit, 0.0] }
+    }
+}
+
+impl Surface {
+    pub fn target(&self) -> &Target {
+        self.target.as_ref().expect("the surface has a size")
+    }
+
+    /// Shows what was drawn, at the screen's next refresh. `false` if the graphics
+    /// device is gone, for example after a driver update.
+    pub fn present(&self) -> bool {
+        let result = unsafe { self.swap.Present(1, DXGI_PRESENT(0)) };
+        result != DXGI_ERROR_DEVICE_REMOVED && result != DXGI_ERROR_DEVICE_RESET
+    }
+}
+
+/// The wallpaper behind the dock, ready for the glass.
+pub struct Backdrop {
+    pub clean: Picture,
+    pub soft: Picture,
+    /// Where its top left corner lies on the surface.
+    pub at: (f32, f32),
+    /// How much screen one of its pixels covers.
+    pub step: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct GlassLook {
+    pub radius: f32,
+    pub opacity: f32,
+    pub tint: Color,
+    pub rim: f32,
+    pub shadow: f32,
+    /// Cursor position and how brightly the glass answers to it.
+    pub glow: (f32, f32, f32),
+}
+
+#[derive(Clone, Copy)]
+pub struct SpriteLook {
+    pub opacity: f32,
+    pub color: Color,
+    pub bright: f32,
+    pub shadow: f32,
+}
+
+impl Default for SpriteLook {
+    fn default() -> SpriteLook {
+        SpriteLook { opacity: 1.0, color: WHITE, bright: 1.0, shadow: 0.0 }
+    }
+}
+
+/// One image being drawn, back to front.
+pub struct Frame<'a> {
+    gfx: &'a Gfx,
+    pub unit: f32,
+    view: [f32; 4],
+}
+
+impl Frame<'_> {
+    fn draw(&self, vertex: &ID3D11VertexShader, count: u32, pixel: &ID3D11PixelShader, pictures: [Option<&Picture>; 2], mut quad: Quad) {
+        quad.view = self.view;
+        let ctx = &self.gfx.ctx;
+        unsafe {
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            if ctx.Map(&self.gfx.constants, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map)).is_err() {
+                return; // the device is gone; `present` will notice
+            }
+            *(map.pData as *mut Quad) = quad;
+            ctx.Unmap(&self.gfx.constants, 0);
+            ctx.VSSetShader(vertex, None);
+            ctx.PSSetShader(pixel, None);
+            ctx.PSSetShaderResources(0, Some(&pictures.map(|p| p.map(|p| p.view.clone()))));
+            ctx.Draw(count, 0);
+        }
+    }
+
+    pub fn glass(&self, on: Rect, look: &GlassLook, back: &Backdrop) {
+        let around = on.grow(30.0 * self.unit);
+        let quad = Quad {
+            rect: [around.l, around.t, around.w(), around.h()],
+            color: look.tint,
+            shape: on.shape(),
+            a: [look.radius, look.opacity, look.rim, look.shadow],
+            b: [look.glow.0, look.glow.1, look.glow.2, 0.0],
+            scene: [back.at.0, back.at.1, 1.0 / (back.clean.w * back.step), 1.0 / (back.clean.h * back.step)],
+            ..Default::default()
+        };
+        self.draw(&self.gfx.quad, 4, &self.gfx.glass, [Some(&back.clean), Some(&back.soft)], quad);
+    }
+
+    pub fn sprite(&self, on: Rect, picture: &Picture, look: &SpriteLook) {
+        // Room for the shadow, which reaches past the picture.
+        let pad = if look.shadow > 0.0 { 0.12 } else { 0.0 };
+        let around = on.grow(on.w() * pad);
+        let blur = (picture.w / 14.0).log2().max(0.0);
+        let quad = Quad {
+            rect: [around.l, around.t, around.w(), around.h()],
+            uv: [-pad, -pad * on.w() / on.h(), 1.0 + pad, 1.0 + pad * on.w() / on.h()],
+            color: look.color,
+            a: [look.opacity, look.bright, look.shadow, blur],
+            ..Default::default()
+        };
+        self.draw(&self.gfx.quad, 4, &self.gfx.sprite, [Some(picture), None], quad);
+    }
+
+    /// Text or a symbol at its natural size, on whole pixels.
+    pub fn text(&self, x: f32, y: f32, picture: &Picture, color: Color) {
+        let look = SpriteLook { color, ..Default::default() };
+        self.sprite(Rect::new(x.round(), y.round(), picture.w, picture.h), picture, &look);
+    }
+
+    pub fn plain(&self, on: Rect, radius: f32, color: Color, rim: f32) {
+        let around = on.grow(1.0);
+        let quad = Quad {
+            rect: [around.l, around.t, around.w(), around.h()],
+            color,
+            shape: on.shape(),
+            a: [radius.min(on.w() / 2.0).min(on.h() / 2.0), 1.0, rim, 0.0],
+            ..Default::default()
+        };
+        self.draw(&self.gfx.quad, 4, &self.gfx.plain, [None, None], quad);
+    }
+
+    /// A window's picture on its way into the dock. `into` = left, right and top
+    /// of the icon; `bend` and `slide` go from 0 to 1.
+    pub fn pour(&self, from: Rect, into: (f32, f32, f32), bend: f32, slide: f32, opacity: f32, picture: &Picture) {
+        const ROWS: u32 = 96; // as in dock.hlsl
+        let quad = Quad {
+            rect: [from.l, from.t, from.w(), from.h()],
+            shape: [into.0, into.1, into.2, 0.0],
+            a: [opacity, bend, slide, 0.0],
+            ..Default::default()
+        };
+        self.draw(&self.gfx.pour, 2 * (ROWS + 1), &self.gfx.poured, [Some(picture), None], quad);
+    }
+}
