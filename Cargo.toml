@@ -1,8 +1,8 @@
 [package]
 name = "glass_dock"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "A liquid glass dock, menu bar and Launchpad that replace the Windows 11 taskbar"
+description = "A liquid glass dock, menu bar and Launchpad that replace the Windows 11 taskbar, with an app for all settings"
 
 [lib]
 name = "glass_dock"

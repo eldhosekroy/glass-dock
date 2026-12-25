@@ -12,9 +12,6 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const COLUMNS: usize = 7;
-const ROWS: usize = 5;
-const PAGE: usize = COLUMNS * ROWS;
 const OPEN: Feel = Feel { speed: 15.0, damping: 1.0 };
 
 pub struct Entry {
@@ -55,6 +52,8 @@ pub struct Launch {
     /// Which list the entries are from, so that late icons find the right one.
     pub list: u32,
     pub query: String,
+    /// Apps on a page: how many side by side, and how many rows.
+    grid: (usize, usize),
     found: Vec<usize>,
     /// Chosen with the keyboard or by searching: a place in `found`.
     chosen: Option<usize>,
@@ -82,6 +81,7 @@ impl Launch {
             entries: Vec::new(),
             list: 0,
             query: String::new(),
+            grid: (7, 5),
             found: Vec::new(),
             chosen: None,
             page: Spring::new(0.0, SOFT),
@@ -101,6 +101,21 @@ impl Launch {
             self.texts = Texts::default();
             self.hide();
         }
+    }
+
+    pub fn set_grid(&mut self, columns: usize, rows: usize) {
+        self.grid = (columns, rows);
+        self.drawn = false;
+    }
+
+    /// How many apps are on a page.
+    fn page_size(&self) -> usize {
+        self.grid.0 * self.grid.1
+    }
+
+    /// The whole wallpaper, blurred.
+    pub fn back(&self) -> Option<&Picture> {
+        self.back.as_ref()
     }
 
     pub fn set_back(&mut self, gfx: &Gfx, strip: Strip) {
@@ -204,7 +219,7 @@ impl Launch {
     // The mouse and the keyboard.
 
     fn pages(&self) -> usize {
-        self.found.len().div_ceil(PAGE).max(1)
+        self.found.len().div_ceil(self.page_size()).max(1)
     }
 
     fn turn_to(&mut self, page: f32) {
@@ -214,11 +229,11 @@ impl Launch {
 
     pub fn point(&mut self, x: i32, y: i32) {
         self.cursor = ((x - self.area.x) as f32, (y - self.area.y) as f32);
+        let last = self.pages() as f32 - 1.0;
         let Some(press) = &mut self.press else { return };
         let by = self.cursor.0 - press.from.0;
         press.moved |= by.abs() > 8.0 * self.unit;
         if press.moved {
-            let last = self.found.len().div_ceil(PAGE).max(1) as f32 - 1.0;
             let to = press.page - by / self.area.w as f32;
             // Beyond the ends it follows reluctantly.
             let inside = to.clamp(0.0, last);
@@ -283,7 +298,8 @@ impl Launch {
     pub fn key(&mut self, key: VIRTUAL_KEY) -> Option<Wish> {
         let now = self.chosen;
         let last = self.found.len().saturating_sub(1);
-        let first = self.page.to as usize * PAGE;
+        let first = self.page.to as usize * self.page_size();
+        let columns = self.grid.0 as isize;
         let step = |by: isize| Some(now.map_or(first.min(last), |i| i.saturating_add_signed(by).min(last)));
         match key {
             VK_ESCAPE if self.query.is_empty() => return Some(Wish::Close),
@@ -298,8 +314,8 @@ impl Launch {
             },
             VK_LEFT => self.chosen = step(-1),
             VK_RIGHT => self.chosen = step(1),
-            VK_UP => self.chosen = step(-(COLUMNS as isize)),
-            VK_DOWN => self.chosen = step(COLUMNS as isize),
+            VK_UP => self.chosen = step(-columns),
+            VK_DOWN => self.chosen = step(columns),
             VK_PRIOR => self.turn_to(self.page.to - 1.0),
             VK_NEXT => self.turn_to(self.page.to + 1.0),
             VK_HOME => self.turn_to(0.0),
@@ -309,7 +325,7 @@ impl Launch {
         if self.found.is_empty() {
             self.chosen = None;
         } else if self.chosen != now {
-            self.turn_to((self.chosen.unwrap_or(0) / PAGE) as f32);
+            self.turn_to((self.chosen.unwrap_or(0) / self.page_size()) as f32);
         }
         self.drawn = false;
         None
@@ -327,7 +343,7 @@ impl Launch {
     fn cell(&self) -> (f32, f32, f32) {
         let u = self.unit;
         let (w, h) = (self.area.w as f32, self.area.h as f32);
-        let (w, h) = (w * 0.84 / COLUMNS as f32, (h - self.top() - self.foot - 34.0 * u) / ROWS as f32);
+        let (w, h) = (w * 0.84 / self.grid.0 as f32, (h - self.top() - self.foot - 34.0 * u) / self.grid.1 as f32);
         (w, h, (h - 46.0 * u).min(w * 0.52).clamp(24.0 * u, 92.0 * u).round())
     }
 
@@ -339,15 +355,15 @@ impl Launch {
     fn icon_place(&self, i: usize) -> Rect {
         let (w, h, icon) = self.cell();
         let side = self.area.w as f32;
-        let (page, at) = (i / PAGE, i % PAGE);
-        let x = side * 0.08 + ((at % COLUMNS) as f32 + 0.5) * w + (page as f32 - self.page.at) * side;
-        let y = self.top() + (at / COLUMNS) as f32 * h + (h - icon - 24.0 * self.unit) / 2.0;
+        let (page, at) = (i / self.page_size(), i % self.page_size());
+        let x = side * 0.08 + ((at % self.grid.0) as f32 + 0.5) * w + (page as f32 - self.page.at) * side;
+        let y = self.top() + (at / self.grid.0) as f32 * h + (h - icon - 24.0 * self.unit) / 2.0;
         Rect::new((x - icon / 2.0).round(), y.round(), icon, icon)
     }
 
     fn at_cursor(&self) -> Option<usize> {
-        let first = self.page.to as usize * PAGE;
-        (first..(first + PAGE).min(self.found.len())).find(|i| {
+        let first = self.page.to as usize * self.page_size();
+        (first..(first + self.page_size()).min(self.found.len())).find(|i| {
             let on = self.icon_place(*i);
             Rect { b: on.b + 24.0 * self.unit, ..on }.grow(6.0 * self.unit).has(self.cursor.0, self.cursor.1)
         })
@@ -441,7 +457,8 @@ impl Launch {
         f.zoom = if self.open.moving() { 1.14 - 0.14 * open } else { 1.0 };
         let (cell, ..) = self.cell();
         let pages = self.page.at.floor().max(0.0) as usize..=self.page.at.ceil().max(0.0) as usize;
-        for i in pages.flat_map(|p| p * PAGE..((p + 1) * PAGE).min(self.found.len())) {
+        let many = self.page_size();
+        for i in pages.flat_map(|p| p * many..((p + 1) * many).min(self.found.len())) {
             let entry = &self.entries[self.found[i]];
             let on = self.icon_place(i);
             if self.chosen == Some(i) {

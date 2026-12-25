@@ -3,6 +3,8 @@
 //! cursor is on.
 
 use crate::gfx::*;
+use crate::prefs::Section;
+use crate::settings::{Number, Switch};
 use crate::system::{Kind, MediaKey, Power};
 use std::collections::HashMap;
 use windows::core::Result;
@@ -19,17 +21,18 @@ pub enum Action {
     Open(u32),
     Pin(u32),
     Unpin(u32),
-    // Settings.
-    Size(usize),
-    Magnify(usize),
-    Hide(usize),
-    Tiles,
-    Replace,
-    Genie,
+    // The settings window.
+    Settings(Section),
+    Flip(Switch),
+    Choose(Number, u32),
+    /// Light or dark, for all of Windows.
+    Dark(bool),
     Startup,
-    WinKey,
-    Trash,
-    Settings,
+    /// Moves a pinned app one place to the left (-1) or to the right (1).
+    Shift(u32, i32),
+    Reset,
+    CloseSettings,
+    MinimizeSettings,
     Quit,
     // The menu bar. The first one presses keys in the app in front.
     Press(&'static [VIRTUAL_KEY]),
@@ -74,7 +77,33 @@ pub enum Action {
 pub enum Slider {
     Brightness,
     Volume,
+    Setting(Number),
 }
+
+/// What the user chose for everything that opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Look {
+    pub dark: bool,
+    /// One of `ACCENTS`.
+    pub accent: usize,
+}
+
+pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
+
+/// Colours for what is chosen or switched on: the name, in dark and in light mode.
+/// White text has to be readable on all of them.
+pub const ACCENTS: [(&str, Color, Color); 8] = [
+    ("Blue", rgb(10, 132, 255), rgb(0, 122, 255)),
+    ("Purple", rgb(175, 82, 222), rgb(165, 70, 215)),
+    ("Pink", rgb(255, 55, 120), rgb(245, 45, 110)),
+    ("Red", rgb(255, 69, 58), rgb(240, 55, 45)),
+    ("Orange", rgb(245, 130, 20), rgb(240, 120, 0)),
+    ("Yellow", rgb(222, 164, 0), rgb(220, 160, 0)),
+    ("Green", rgb(48, 180, 80), rgb(40, 170, 72)),
+    ("Graphite", rgb(128, 128, 136), rgb(118, 118, 126)),
+];
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -92,13 +121,14 @@ pub struct Theme {
 pub const RED: Color = [1.0, 0.27, 0.23, 1.0];
 
 impl Theme {
-    pub fn new(dark: bool) -> Theme {
+    pub fn new(Look { dark, accent }: Look) -> Theme {
         let v = if dark { 1.0 } else { 0.0 };
         let c = |a: f32| [v, v, v, a];
+        let (_, on_dark, on_light) = ACCENTS[accent.min(ACCENTS.len() - 1)];
         if dark {
-            Theme { dark, ink: c(0.96), dim: c(0.62), glow: c(0.12), cell: c(0.16), line: c(0.14), accent: [0.04, 0.52, 1.0, 1.0] }
+            Theme { dark, ink: c(0.96), dim: c(0.62), glow: c(0.12), cell: c(0.16), line: c(0.14), accent: on_dark }
         } else {
-            Theme { dark, ink: c(0.88), dim: c(0.56), glow: c(0.08), cell: c(0.12), line: c(0.12), accent: [0.0, 0.48, 1.0, 1.0] }
+            Theme { dark, ink: c(0.88), dim: c(0.56), glow: c(0.08), cell: c(0.12), line: c(0.12), accent: on_light }
         }
     }
 
@@ -156,6 +186,42 @@ pub struct Page {
     pub thumbs: Vec<Thumb>,
 }
 
+impl Page {
+    /// Draws it with the cursor on the spot `hot`. How glass is drawn depends on
+    /// what lies behind the page, so that is left to `glass`.
+    pub fn draw(&self, f: &Frame, theme: &Theme, hot: Option<usize>, glass: &dyn Fn(Rect, f32)) {
+        self.draw_these(&self.pieces, f, theme, hot, glass);
+    }
+
+    fn draw_these(&self, pieces: &[Piece], f: &Frame, theme: &Theme, hot: Option<usize>, glass: &dyn Fn(Rect, f32)) {
+        for piece in pieces {
+            match piece {
+                Piece::Glass(area, radius) => glass(*area, *radius),
+                Piece::Plain(area, radius, color) => f.plain(*area, *radius, *color, 0.0),
+                Piece::Light(i) if hot == Some(*i) => {
+                    let spot = &self.spots[*i];
+                    match spot.lit {
+                        Lit::Glow => f.plain(spot.area, spot.radius, theme.glow, 0.0),
+                        Lit::Accent => f.plain(spot.area, spot.radius, theme.accent, 0.0),
+                        Lit::No => {}
+                    }
+                }
+                Piece::Light(_) => {}
+                Piece::Text(picture, x, y, color, spot) => {
+                    let lit = spot.is_some() && *spot == hot;
+                    f.text(*x, *y, picture, if lit { WHITE } else { *color });
+                }
+                Piece::Image(area, picture, radius) => f.sprite(*area, picture, &SpriteLook { radius: *radius, ..Default::default() }),
+                Piece::When(spots, inner) => {
+                    if hot.is_some_and(|h| spots.contains(&h)) {
+                        self.draw_these(inner, f, theme, hot, glass);
+                    }
+                }
+            }
+        }
+    }
+}
+
 type Key = (String, u32, i32, bool, u32, u32);
 
 /// Texts that were drawn before, so that a page can be made again quickly.
@@ -194,9 +260,9 @@ pub struct Kit<'a> {
 }
 
 impl<'a> Kit<'a> {
-    pub fn new(gfx: &'a Gfx, u: f32, dark: bool, texts: &'a mut Texts) -> Kit<'a> {
+    pub fn new(gfx: &'a Gfx, u: f32, look: Look, texts: &'a mut Texts) -> Kit<'a> {
         texts.limit(400);
-        Kit { gfx, u, theme: Theme::new(dark), page: Page::default(), texts }
+        Kit { gfx, u, theme: Theme::new(look), page: Page::default(), texts }
     }
 
     fn make(&mut self, text: &str, size: f32, weight: i32, symbols: bool, max: f32, lines: u32) -> Result<Picture> {
@@ -267,12 +333,13 @@ impl<'a> Kit<'a> {
         Ok(())
     }
 
-    pub fn switch(&mut self, r: f32, cy: f32, on: bool) {
+    /// `on` goes from 0 to 1, so that it can glide.
+    pub fn switch(&mut self, r: f32, cy: f32, on: f32) {
         let u = self.u;
         let track = Rect::new(r - 34.0 * u, cy - 10.0 * u, 34.0 * u, 20.0 * u);
-        let color = if on { [0.20, 0.78, 0.35, 1.0] } else { self.theme.cell };
-        self.plain(track, 10.0, color);
-        let x = if on { track.r - 10.0 * u } else { track.l + 10.0 * u };
+        self.plain(track, 10.0, self.theme.cell);
+        self.plain(track, 10.0, alpha(self.theme.accent, on.clamp(0.0, 1.0)));
+        let x = track.l + 10.0 * u + on * (track.w() - 20.0 * u);
         self.plain(Rect::around(x, cy, 16.0 * u, 16.0 * u), 8.0, WHITE);
     }
 

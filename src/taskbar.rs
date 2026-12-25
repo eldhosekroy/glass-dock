@@ -183,6 +183,16 @@ pub fn to_front(window: HWND) {
     }
 }
 
+/// Gives the settings window round corners, and a frame that fits its colour.
+pub fn dress(window: HWND, dark: bool) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    let (round, dark) = (DWMWCP_ROUND, BOOL::from(dark));
+    unsafe {
+        let _ = DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Room for the dock, so that maximised windows end above it.
 

@@ -393,6 +393,31 @@ fn is_tool(target: &str) -> bool {
     target.ends_with(".msc") || target.contains(r"\windows\system32\") || target.contains(r"\windows\syswow64\")
 }
 
+/// Puts this program into the user's Start menu, or takes it out again.
+pub fn list_itself(on: bool) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.to_string_lossy().into_owned();
+    unsafe {
+        let Ok(folder) = SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None).map(take_string) else { return };
+        let path = format!(r"{folder}\Glass Dock.lnk");
+        // A shortcut to another copy is replaced, but only its own is removed.
+        let own = pin_from_file(&path).is_some_and(|p| p.id.exe.eq_ignore_ascii_case(&exe));
+        if on && !own {
+            let _ = make_link(&path, &exe);
+        } else if !on && own {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+unsafe fn make_link(path: &str, exe: &str) -> Result<()> {
+    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+    link.SetPath(&HSTRING::from(exe))?;
+    link.SetDescription(w!("The dock, the menu bar and their settings"))?;
+    link.cast::<IPersistFile>()?.Save(&HSTRING::from(path), true)
+}
+
 fn pinned_folder() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
 }

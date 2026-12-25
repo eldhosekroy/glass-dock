@@ -37,10 +37,10 @@ pub struct Battery {
 
 // ---------------------------------------------------------------------------
 
-/// Time and date the way the user has set them in Windows.
-pub fn clock() -> (String, String) {
+/// Day of the week, date and time, the way the user has set them in Windows.
+pub fn clock() -> [String; 3] {
     let now = unsafe { GetLocalTime() };
-    (time_text(&now), date_text(&now, "ddd d MMM"))
+    [date_text(&now, "ddd"), date_text(&now, "d MMM"), time_text(&now)]
 }
 
 /// For the label above the clock.
@@ -264,7 +264,7 @@ mod tests {
     fn the_clock_is_never_late() {
         let wait = until_next_minute();
         assert!((1..=60_000).contains(&wait));
-        let (time, date) = clock();
+        let [_, date, time] = clock();
         assert!(time.contains(|c: char| c.is_ascii_digit()) && !date.is_empty());
     }
 }

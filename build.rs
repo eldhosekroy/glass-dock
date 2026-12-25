@@ -1,11 +1,12 @@
-//! Compiles the shaders and puts logo/GlassDock.ico into the app. The resource
-//! section is written here directly, so building needs no resource compiler.
+//! Compiles the shaders and puts logo/GlassDock.ico, the app's name and its version
+//! into the app. The resource section is written here directly, so building needs no resource compiler.
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::{env, fs, path::Path, ptr::null_mut};
 
 const RT_ICON: u32 = 3;
 const RT_GROUP_ICON: u32 = 14;
+const RT_VERSION: u32 = 16;
 const ENGLISH_US: u32 = 0x409;
 const SUBDIRECTORY: u32 = 0x8000_0000;
 
@@ -115,23 +116,74 @@ fn table(out: &mut Vec<u8>, entries: &[(u32, u32)]) {
     }
 }
 
+/// Part of the app's version details: a name, a value, and more parts inside. All
+/// of them begin at multiples of four bytes.
+fn detail(name: &str, text: bool, value: &[u8], inside: &[Vec<u8>]) -> Vec<u8> {
+    let pad = |out: &mut Vec<u8>| out.resize((out.len() + 3) & !3, 0);
+    let count = if text { value.len() / 2 } else { value.len() };
+    let mut out = vec![0, 0];
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    out.extend_from_slice(&(text as u16).to_le_bytes());
+    out.extend(wide(name));
+    pad(&mut out);
+    out.extend_from_slice(value);
+    for part in inside {
+        pad(&mut out);
+        out.extend_from_slice(part);
+    }
+    let size = out.len() as u16;
+    out[..2].copy_from_slice(&size.to_le_bytes());
+    out
+}
+
+fn wide(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
+/// The name and version that Windows shows, for example in the Task Manager.
+fn version() -> Vec<u8> {
+    let number = |part: &str| env::var(format!("CARGO_PKG_VERSION_{part}")).unwrap().parse::<u32>().unwrap();
+    let (high, low) = (number("MAJOR") << 16 | number("MINOR"), number("PATCH") << 16);
+    // Signature, layout, file and product version, no flags, a Windows program.
+    let fixed = [0xFEEF_04BD, 0x1_0000, high, low, high, low, 0x3F, 0, 0x4_0004, 1, 0, 0, 0];
+    let fixed: Vec<u8> = fixed.into_iter().flat_map(u32::to_le_bytes).collect();
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let texts = [("FileDescription", "Glass Dock"), ("ProductName", "Glass Dock"), ("FileVersion", &version), ("ProductVersion", &version)];
+    let texts: Vec<_> = texts.iter().map(|(name, value)| detail(name, true, &wide(value), &[])).collect();
+    let table = detail("040904B0", true, &[], &texts);
+    let language = detail("Translation", false, &[0x09, 0x04, 0xB0, 0x04], &[]);
+    detail("VS_VERSION_INFO", false, &fixed, &[
+        detail("StringFileInfo", true, &[], &[table]),
+        detail("VarFileInfo", true, &[], &[language]),
+    ])
+}
+
 /// A COFF object holding one .rsrc section: type > id > language > data.
 fn object_file(ico: &[u8]) -> Vec<u8> {
-    let items = resources(ico);
+    let mut items = resources(ico);
+    items.push((RT_VERSION, 1, version()));
     let n = items.len() as u32;
-    let icons = n - 1;
-    let ids_at = 16 + 2 * 8;
-    let group_at = ids_at + 16 + icons * 8;
-    let languages_at = group_at + 16 + 8;
+    let mut kinds: Vec<u32> = items.iter().map(|i| i.0).collect();
+    kinds.dedup();
+    // One table with the kinds, one for each kind, one for each item, then where
+    // the data of each item is.
+    let languages_at = 16 + kinds.len() as u32 * (8 + 16) + n * 8;
     let records_at = languages_at + n * 24;
     let mut data_at = records_at + n * 16;
 
     let mut section = Vec::new();
-    table(&mut section, &[(RT_ICON, SUBDIRECTORY | ids_at), (RT_GROUP_ICON, SUBDIRECTORY | group_at)]);
-    let language = |i: u32| SUBDIRECTORY | (languages_at + i * 24);
-    let ids: Vec<_> = (0..icons).map(|i| (items[i as usize].1, language(i))).collect();
-    table(&mut section, &ids);
-    table(&mut section, &[(1, language(icons))]);
+    let mut at = 16 + kinds.len() as u32 * 8;
+    let mut first = Vec::new();
+    for kind in &kinds {
+        first.push((*kind, SUBDIRECTORY | at));
+        at += 16 + 8 * items.iter().filter(|i| i.0 == *kind).count() as u32;
+    }
+    table(&mut section, &first);
+    for kind in &kinds {
+        let ids: Vec<_> = (0..n).zip(&items).filter(|(_, item)| item.0 == *kind)
+            .map(|(i, item)| (item.1, SUBDIRECTORY | (languages_at + i * 24))).collect();
+        table(&mut section, &ids);
+    }
     for i in 0..n {
         table(&mut section, &[(ENGLISH_US, records_at + i * 16)]);
     }

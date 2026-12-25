@@ -224,6 +224,7 @@ impl Gfx {
                 FillMode: D3D11_FILL_SOLID,
                 CullMode: D3D11_CULL_NONE,
                 DepthClipEnable: true.into(),
+                ScissorEnable: true.into(),
                 ..Default::default()
             };
             device.CreateRasterizerState(&no_cull, Some(&mut raster))?;
@@ -466,7 +467,9 @@ impl Gfx {
             self.ctx.RSSetViewports(Some(&[port]));
             self.ctx.ClearRenderTargetView(&target.rtv, &[0.0; 4]);
         }
-        Frame { gfx: self, unit, lift: 0.0, slide: 0.0, zoom: 1.0, about: (0.0, 0.0), fade: 1.0, view: [2.0 / target.w as f32, 2.0 / target.h as f32, unit, 0.0] }
+        let frame = Frame { gfx: self, unit, lift: 0.0, slide: 0.0, zoom: 1.0, about: (0.0, 0.0), fade: 1.0, view: [2.0 / target.w as f32, 2.0 / target.h as f32, unit, 0.0], size: (target.w, target.h) };
+        frame.only(None);
+        frame
     }
 }
 
@@ -539,9 +542,18 @@ pub struct Frame<'a> {
     /// How visible everything is.
     pub fade: f32,
     view: [f32; 4],
+    size: (u32, u32),
 }
 
 impl Frame<'_> {
+    /// From now on, only what lies in this part of the surface is drawn.
+    pub fn only(&self, part: Option<Rect>) {
+        use windows::Win32::Foundation::RECT;
+        let whole = RECT { left: 0, top: 0, right: self.size.0 as i32, bottom: self.size.1 as i32 };
+        let part = part.map_or(whole, |r| RECT { left: r.l as i32, top: r.t as i32, right: r.r as i32, bottom: r.b as i32 });
+        unsafe { self.gfx.ctx.RSSetScissorRects(Some(&[part])) };
+    }
+
     fn put(&self, on: Rect) -> Rect {
         let moved = on.moved(self.slide, self.lift);
         if self.zoom == 1.0 {
@@ -609,13 +621,18 @@ impl Frame<'_> {
     }
 
     pub fn plain(&self, on: Rect, radius: f32, color: Color, rim: f32) {
+        self.outline(on, radius, color, rim, 0.0);
+    }
+
+    /// Only the outline of a rounded box, or all of it if `thick` is 0.
+    pub fn outline(&self, on: Rect, radius: f32, color: Color, rim: f32, thick: f32) {
         let on = self.put(on);
         let around = on.grow(1.0);
         let quad = Quad {
             rect: [around.l, around.t, around.w(), around.h()],
             color,
             shape: on.shape(),
-            a: [(radius * self.zoom).min(on.w() / 2.0).min(on.h() / 2.0), self.fade, rim, 0.0],
+            a: [(radius * self.zoom).min(on.w() / 2.0).min(on.h() / 2.0), self.fade, rim, thick * self.zoom],
             ..Default::default()
         };
         self.draw(&self.gfx.quad, 4, &self.gfx.plain, [None, None], quad);

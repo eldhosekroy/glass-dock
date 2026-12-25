@@ -82,7 +82,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn new(window: HWND, kind: PanelKind, owner: u32, page: Page, unit: f32, dark: bool, room: Room) -> Panel {
+    pub fn new(window: HWND, kind: PanelKind, owner: u32, page: Page, unit: f32, look: Look, room: Room) -> Panel {
         let edge = (MARGIN * unit).ceil();
         let (w, h) = page.size;
         let (area, origin) = if kind == PanelKind::Column {
@@ -109,7 +109,7 @@ impl Panel {
             window,
             page,
             unit,
-            theme: Theme::new(dark),
+            theme: Theme::new(look),
             area,
             origin,
             hangs: room.hangs.is_some(),
@@ -198,8 +198,8 @@ impl Panel {
         }
     }
 
-    pub fn set_theme(&mut self, dark: bool) {
-        self.theme = Theme::new(dark);
+    pub fn set_theme(&mut self, look: Look) {
+        self.theme = Theme::new(look);
         self.drawn = false;
     }
 
@@ -330,43 +330,16 @@ impl Panel {
         f.about = (self.page.size.0 / 2.0, if self.hangs { 0.0 } else { self.page.size.1 });
         f.slide = at.0 + self.origin.0 + slide.round();
         f.lift = at.1 + self.origin.1 - self.scroll.at.round();
-        self.pieces(f, &self.page.pieces, strip, back, at);
-        (f.fade, f.zoom, f.slide, f.lift) = (1.0, 1.0, 0.0, 0.0);
-    }
-
-    fn pieces(&self, f: &Frame, pieces: &[Piece], strip: &Strip, back: &Backdrop, at: (f32, f32)) {
-        for piece in pieces {
-            match piece {
-                Piece::Glass(area, radius) => {
-                    let on = area.moved(f.slide - at.0 + self.area.x as f32, f.lift - at.1 + self.area.y as f32);
-                    if on.b < self.area.y as f32 - 40.0 || on.t > (self.area.y + self.area.h) as f32 + 40.0 {
-                        continue;
-                    }
-                    let tint = self.theme.tint(strip.light_at(on.l, on.t, on.r, on.b));
-                    f.glass(*area, &GlassLook { radius: *radius, opacity: 1.0, tint, rim: 0.85, shadow: 0.34, glow: (0.0, 0.0, 0.0) }, back);
-                }
-                Piece::Plain(area, radius, color) => f.plain(*area, *radius, *color, 0.0),
-                Piece::Light(i) if self.hot == Some(*i) => {
-                    let spot = &self.page.spots[*i];
-                    match spot.lit {
-                        Lit::Glow => f.plain(spot.area, spot.radius, self.theme.glow, 0.0),
-                        Lit::Accent => f.plain(spot.area, spot.radius, self.theme.accent, 0.0),
-                        Lit::No => {}
-                    }
-                }
-                Piece::Light(_) => {}
-                Piece::Text(picture, x, y, color, spot) => {
-                    let lit = spot.is_some() && *spot == self.hot;
-                    f.text(*x, *y, picture, if lit { WHITE } else { *color });
-                }
-                Piece::Image(area, picture, radius) => f.sprite(*area, picture, &SpriteLook { radius: *radius, ..Default::default() }),
-                Piece::When(spots, inner) => {
-                    if self.hot.is_some_and(|h| spots.contains(&h)) {
-                        self.pieces(f, inner, strip, back, at);
-                    }
-                }
+        let (slide, lift) = (f.slide - at.0 + self.area.x as f32, f.lift - at.1 + self.area.y as f32);
+        self.page.draw(f, &self.theme, self.hot, &|area, radius| {
+            let on = area.moved(slide, lift);
+            if on.b < self.area.y as f32 - 40.0 || on.t > (self.area.y + self.area.h) as f32 + 40.0 {
+                return;
             }
-        }
+            let tint = self.theme.tint(strip.light_at(on.l, on.t, on.r, on.b));
+            f.glass(area, &GlassLook { radius, opacity: 1.0, tint, rim: 0.85, shadow: 0.34, glow: (0.0, 0.0, 0.0) }, back);
+        });
+        (f.fade, f.zoom, f.slide, f.lift) = (1.0, 1.0, 0.0, 0.0);
     }
 
     /// Windows draws the live pictures itself, on top.

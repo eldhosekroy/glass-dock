@@ -22,6 +22,7 @@ pub enum From {
     Panel,
     Bar,
     Launch,
+    App,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,11 @@ pub enum Event {
     PanelInactive,
     /// The Launchpad lost the keyboard to this window.
     LaunchInactive(isize),
+    /// The settings window got the keyboard, or lost it.
+    AppActive(bool),
+    AppClose,
+    /// The app was started once more: its window should open.
+    AppOpen,
     /// The Windows key was pressed.
     WinKey,
     Timer(usize),
@@ -87,6 +93,8 @@ pub enum Event {
     /// An icon for the Launchpad: which list of apps, and which app in it.
     AppIcon(u32, usize, Icon),
     AppsDone,
+    /// The icon of this program.
+    Badge(Icon),
     /// Something in the Trash changed.
     TrashChanged,
     /// Whether something is in it.

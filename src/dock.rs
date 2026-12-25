@@ -1,6 +1,8 @@
 //! The dock: what is on it, where it goes, how it reacts and how it is drawn.
-//! It also passes events on to the menu bar and the Launchpad (dock/top.rs).
+//! It also passes events on to the menu bar and the Launchpad (dock/top.rs), and
+//! to the settings window (dock/app.rs).
 
+use crate::app::AppWindow;
 use crate::apps::{self, AppId, Pin, Window, Windows};
 use crate::art;
 use crate::bar::{Bar, Part, Status};
@@ -14,11 +16,12 @@ use crate::notes;
 use crate::pages::{self, Controls, Inbox, Row};
 use crate::panel::{Panel, PanelKind, Room};
 use crate::scene;
-use crate::settings::{self, Settings};
+use crate::prefs::Section;
+use crate::settings::{self, Number, Settings, Switch};
 use crate::status::{self, Battery, Net, Sound, Volume};
 use crate::system::{self, Kind as RadioKind};
 use crate::taskbar::{self, Cover, Peek};
-use crate::ui::{Action, Kit, Page, Slider, Texts};
+use crate::ui::{Action, Kit, Look, Page, Slider, Texts};
 use crate::wallpaper::{self, Area, Loaded, Strip, Wanted};
 use crate::work::{beside, beside_waiting, Button, Event, From, Post};
 use windows::core::Result;
@@ -26,14 +29,12 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod app;
 mod top;
 
 // All lengths are in units: 1/96 inch, multiplied by the screen's scaling.
-const ICON: [f32; 3] = [30.0, 37.0, 46.0];
-const GAIN: [f32; 3] = [0.0, 0.4, 0.8];
 /// Half the width of the wave, in icons.
 const REACH: f32 = 2.7;
-const GAP: f32 = 7.0;
 const PAD_X: f32 = 5.0;
 const PAD_TOP: f32 = 6.0;
 const PAD_BOTTOM: f32 = 9.0;
@@ -133,11 +134,28 @@ pub struct Metrics {
     pub ground: i32,
     pub icon: f32,
     pub gain: f32,
+    pub gap: f32,
+    /// There is space for the largest icons. While a slider changes their size, the
+    /// surface then stays as it is.
+    pub roomy: bool,
 }
 
 impl Metrics {
     pub fn new(unit: f32, monitor: Area, ground: i32, settings: &Settings) -> Metrics {
-        Metrics { unit, monitor, ground, icon: (ICON[settings.size] * unit).round(), gain: GAIN[settings.magnify] }
+        let number = |which| settings.get(which) as f32;
+        Metrics {
+            unit,
+            monitor,
+            ground,
+            icon: (number(Number::Icon) * unit).round(),
+            gain: number(Number::Magnify) / 100.0,
+            gap: number(Number::Gap) * unit,
+            roomy: false,
+        }
+    }
+    /// The width of an icon with the space around it.
+    fn slot(&self) -> f32 {
+        self.icon + self.gap
     }
     fn glass_height(&self) -> f32 {
         self.icon + (PAD_TOP + PAD_BOTTOM) * self.unit
@@ -148,8 +166,10 @@ impl Metrics {
     }
     /// The drawing surface also holds enlarged and hopping icons, and labels.
     pub fn height(&self) -> i32 {
-        let above = self.icon * (self.gain + HOP_HEIGHT) + LABEL * self.unit;
-        (self.glass_height() + MARGIN * self.unit + above).ceil() as i32
+        let most = |which: Number| which.range().1 as f32;
+        let (icon, gain) = if self.roomy { (most(Number::Icon) * self.unit, most(Number::Magnify) / 100.0) } else { (self.icon, self.gain) };
+        let glass = icon + (PAD_TOP + PAD_BOTTOM) * self.unit;
+        (glass + MARGIN * self.unit + icon * (gain + HOP_HEIGHT) + LABEL * self.unit).ceil() as i32
     }
     /// The surface's place on the screen.
     pub fn surface(&self) -> Area {
@@ -183,10 +203,12 @@ pub struct Handles {
     pub panel: HWND,
     pub bar: HWND,
     pub launch: HWND,
+    /// The settings. Unlike the others, it is an ordinary window.
+    pub app: HWND,
 }
 
 impl Handles {
-    /// All that can be seen.
+    /// All that can be seen, except for the settings.
     fn visible(&self) -> [isize; 5] {
         [self.show, self.touch, self.panel, self.bar, self.launch].map(|w| w.0 as isize)
     }
@@ -210,6 +232,9 @@ pub struct Dock {
     sound: Option<Sound>,
     bar: Bar,
     launch: Launch,
+    app: AppWindow,
+    /// Windows starts the dock at sign-in.
+    startup: bool,
     /// What was typed into the search.
     query: String,
     /// The app that the menu bar shows.
@@ -260,6 +285,8 @@ pub struct Dock {
     brightness: (Option<u8>, bool),
     genie: Option<Genie>,
     touch_area: Vec<Area>,
+    /// A slider has changed the sizes.
+    unfit: bool,
     pub broken: bool,
     pub quit: bool,
     dirty: bool,
@@ -330,6 +357,8 @@ impl Dock {
             sound: None,
             bar: Bar::new(handles.bar),
             launch: Launch::new(handles.launch),
+            app: AppWindow::new(handles.app),
+            startup: false,
             query: String::new(),
             named: Front::default(),
             full: false,
@@ -363,13 +392,15 @@ impl Dock {
             brightness: (None, false),
             genie: None,
             touch_area: Vec::new(),
+            unfit: false,
             broken: false,
             quit: false,
             dirty: true,
             handles,
             settings,
         };
-        dock.away = dock.settings.hide == 2;
+        dock.away = dock.settings.get(Number::Hide) == 2;
+        dock.set_grid();
         dock.add(Kind::Start);
         for pin in dock.settings.pins.clone() {
             dock.add(Kind::App(App { id: pin.id.clone(), name: pin.name.clone(), pin: Some(pin), windows: Vec::new() }));
@@ -394,7 +425,7 @@ impl Dock {
 
     /// The Trash comes or goes, with the line before it.
     fn show_trash(&mut self) {
-        let on = self.settings.trash;
+        let on = self.settings.is(Switch::Trash);
         if on && !self.items.iter().any(|i| matches!(i.kind, Kind::Trash)) {
             self.items.push(Item::new(u32::MAX, Kind::Trash, false));
         }
@@ -440,6 +471,13 @@ impl Dock {
         self.timer(TIMER_CLOCK, status::until_next_minute());
         self.timer(TIMER_TRIM, 4000);
         self.timer(TIMER_APPS, 1500);
+        if self.settings.is(Switch::Listed) {
+            beside(|| apps::list_itself(true));
+        }
+        if settings::is_new() {
+            self.settings.save();
+            self.open_app(None);
+        }
     }
 
     fn timer(&self, id: usize, ms: u32) {
@@ -460,17 +498,19 @@ impl Dock {
     /// Finds the screen, takes its space there and fits the dock to it.
     pub fn arrange(&mut self) {
         let Some((unit, monitor)) = primary_monitor() else { return };
-        if self.settings.replace {
+        self.unfit = false;
+        let replace = self.settings.is(Switch::Replace);
+        if replace {
             taskbar::hide();
         } else {
             taskbar::restore();
         }
-        taskbar::take_windows_key(self.handles.hub, self.settings.win_key);
+        taskbar::take_windows_key(self.handles.hub, self.settings.is(Switch::WinKey));
         taskbar::reserve_top(self.handles.bar, monitor, (crate::bar::HEIGHT * unit).round() as i32);
         let first = Metrics::new(unit, monitor, monitor.y + monitor.h, &self.settings);
-        let ground = if self.settings.hide > 0 {
+        let ground = if self.settings.get(Number::Hide) > 0 {
             taskbar::release(self.handles.hub);
-            if self.settings.replace { first.ground } else { taskbar::work_area_bottom() }
+            if replace { first.ground } else { taskbar::work_area_bottom() }
         } else {
             taskbar::reserve(self.handles.hub, monitor, first.reserved(), Self::WM_SPACE)
         };
@@ -511,8 +551,12 @@ impl Dock {
                 item.label = None;
             }
         }
+        self.settle_backdrops();
         self.make_pictures();
         self.update_bar();
+        if self.app.is_open() {
+            self.fit_app();
+        }
         self.dirty = true;
     }
 
@@ -584,7 +628,16 @@ impl Dock {
             self.put_behind(dock, false);
             self.bar.set_back(&self.gfx, bar);
             self.launch.set_back(&self.gfx, launch);
+            self.app.touch();
             self.dirty = true;
+        }
+    }
+
+    /// The surface may have moved; what is behind it has not.
+    fn settle_backdrops(&mut self) {
+        let on = self.metrics.surface();
+        for behind in [&mut self.behind, &mut self.before, &mut self.wallpaper].into_iter().flatten() {
+            behind.back.at = ((behind.strip.area.x - on.x) as f32, (behind.strip.area.y - on.y) as f32);
         }
     }
 
@@ -719,7 +772,7 @@ impl Dock {
         let Some(post) = self.post.clone() else { return };
         let Some(app) = self.item(number).and_then(|i| i.app_mut()) else { return };
         let (places, id, named) = (places(app), app.id.clone(), !app.name.is_empty());
-        let tiles = self.settings.tiles;
+        let tiles = self.settings.is(Switch::Tiles);
         let dress = move |icon: Option<Icon>| if tiles { icon.map(|i| icons::tile(&i)) } else { icon };
         beside(move || {
             // Explorer sometimes needs a second try, above all right after an app
@@ -764,16 +817,17 @@ impl Dock {
             }
         }
         self.make_pictures();
+        self.app.touch();
         self.dirty = true;
     }
 
     /// Opens an app that is not running, or another window of it.
     fn launch(&mut self, number: u32) {
-        let clock = self.clock;
+        let (clock, hops) = (self.clock, self.settings.is(Switch::Hop));
         let Some(item) = self.item(number) else { return };
         let Some(app) = item.app() else { return };
         let places = places(app);
-        item.hop = Some(Hop { since: clock, stop: None });
+        item.hop = hops.then_some(Hop { since: clock, stop: None });
         beside(move || {
             let _ = places.iter().any(|p| apps::open(p));
         });
@@ -794,7 +848,7 @@ impl Dock {
 
     fn minimize(&mut self, number: u32, window: isize) {
         let place = self.layout().1.iter().zip(&self.items).find(|(_, i)| i.number == number).map(|(p, _)| *p);
-        if let (true, Some(p)) = (self.settings.genie, place) {
+        if let (true, Some(p)) = (self.settings.is(Switch::Genie), place) {
             let m = self.metrics;
             let area = m.surface();
             let top = area.y as f32 + m.glass_bottom() - (PAD_BOTTOM * m.unit) - m.icon * p.scale;
@@ -816,7 +870,7 @@ impl Dock {
     fn rest(&self) -> (f32, Vec<(f32, f32)>) {
         let m = &self.metrics;
         let u = m.unit;
-        let slot = m.icon + GAP * u;
+        let slot = m.slot();
         let widths: Vec<f32> = self.items.iter().map(|i| {
             i.room.at.max(0.0) * if i.is_divider() { DIVIDER * u } else { slot }
         }).collect();
@@ -834,8 +888,7 @@ impl Dock {
     }
 
     fn wave(&self) -> Wave {
-        let slot = self.metrics.icon + GAP * self.metrics.unit;
-        Wave { center: self.wave_at.at, reach: REACH * slot, gain: self.metrics.gain * self.wave_on.at.max(0.0) }
+        Wave { center: self.wave_at.at, reach: REACH * self.metrics.slot(), gain: self.metrics.gain * self.wave_on.at.max(0.0) }
     }
 
     /// The glass of the dock, and each item as it is drawn.
@@ -960,6 +1013,7 @@ impl Dock {
                     let now = match which {
                         Slider::Volume => self.status.volume.map_or(0.0, |v| v.level),
                         Slider::Brightness => self.controls.brightness.unwrap_or(0) as f32 / 100.0,
+                        Slider::Setting(_) => return,
                     };
                     self.slide(which, now + 0.04 * turns);
                 }
@@ -989,6 +1043,9 @@ impl Dock {
             Event::Move(From::Bar, ..) | Event::Leave(From::Bar) | Event::Down(From::Bar, _) | Event::Up(From::Bar, _) | Event::Wheel(From::Bar, _) => self.on_bar(event),
             Event::Move(From::Launch, ..) | Event::Leave(From::Launch) | Event::Down(From::Launch, _) | Event::Up(From::Launch, _) | Event::Wheel(From::Launch, _)
             | Event::Key(From::Launch, _) | Event::Char(From::Launch, _) | Event::LaunchInactive(_) => self.on_launch(event),
+            Event::Move(From::App, ..) | Event::Leave(From::App) | Event::Down(From::App, _) | Event::Up(From::App, _) | Event::Wheel(From::App, _)
+            | Event::Key(From::App, _) | Event::Char(From::App, _) | Event::AppActive(_) | Event::AppClose | Event::AppOpen => self.on_app(event),
+            Event::Badge(icon) => self.set_badge(&icon),
             Event::Key(..) | Event::Char(..) => {}
             Event::WinKey => {
                 if taskbar::pressed_by_us() {
@@ -1001,7 +1058,10 @@ impl Dock {
                 }
             }
             Event::Apps(all) => self.set_apps(all),
-            Event::AppIcon(list, i, icon) => self.launch.set_icon(&self.gfx, list, i, &icon),
+            Event::AppIcon(list, i, icon) => {
+                self.launch.set_icon(&self.gfx, list, i, &icon);
+                self.app.touch();
+            }
             Event::AppsDone => self.timer(TIMER_TRIM, 2000),
             Event::TrashChanged => self.timer(TIMER_TRASH, 400),
             Event::Trash(full) => {
@@ -1034,7 +1094,7 @@ impl Dock {
             }
             Event::Attention(window) => {
                 let clock = self.clock;
-                let front = self.front;
+                let front = if self.settings.is(Switch::Hop) { self.front } else { window };
                 let asks = |i: &&mut Item| i.app().is_some_and(|a| a.windows.contains(&window) && !a.windows.contains(&front));
                 if let Some(item) = self.items.iter_mut().find(asks) {
                     if item.hop.is_none() {
@@ -1066,7 +1126,7 @@ impl Dock {
             Event::Backdrop(..) => {} // a newer look is on its way
             Event::Explorer => self.arrange(),
             Event::TaskbarShown => {
-                if self.settings.replace && !self.peeking {
+                if self.settings.is(Switch::Replace) && !self.peeking {
                     taskbar::conceal();
                 }
             }
@@ -1074,6 +1134,8 @@ impl Dock {
             Event::Theme => {
                 self.dark = system::dark_mode();
                 self.refresh_panel();
+                self.app.touch();
+                taskbar::dress(self.handles.app, self.dark);
             }
             Event::Photo(id, strip) => {
                 if id == self.photos {
@@ -1180,7 +1242,7 @@ impl Dock {
                 if self.panel_kind() == Some(PanelKind::Previews) && !matches!(self.hover, Some(Spot::Item(_))) {
                     self.close_panel();
                 }
-                if self.hover.is_none() && self.panel.is_none() && self.drag.is_none() && self.hides() && !self.launch.is_open() {
+                if self.hover.is_none() && self.panel.is_none() && self.drag.is_none() && self.hides() && !self.launch.is_open() && !self.app.holds() {
                     self.away = true;
                     self.aim();
                 }
@@ -1267,6 +1329,7 @@ impl Dock {
             // Takes a moment, so it waits until nobody is looking.
             TIMER_TRIM if self.moving() || self.hover.is_some() || self.panel.is_some() || self.launch.is_open() => self.timer(TIMER_TRIM, 4000),
             TIMER_TRIM => {
+                self.app.let_go();
                 self.gfx.trim();
                 unsafe {
                     use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
@@ -1304,8 +1367,9 @@ impl Dock {
 
     /// Whether the dock goes away when it is not used.
     fn hides(&self) -> bool {
-        match self.settings.hide {
+        match self.settings.get(Number::Hide) {
             0 => self.cover == Cover::Screen,
+            1 if self.app.is_active() => self.cover == Cover::Screen,
             1 => self.cover != Cover::None,
             _ => true,
         }
@@ -1389,7 +1453,8 @@ impl Dock {
         match self.hover {
             Some(Spot::Item(number)) => {
                 self.stop_timer(TIMER_LEAVE);
-                let open = self.item(number).and_then(|i| i.app()).is_some_and(|a| !a.windows.is_empty());
+                let shows = self.settings.is(Switch::Previews);
+                let open = shows && self.item(number).and_then(|i| i.app()).is_some_and(|a| !a.windows.is_empty());
                 match &self.panel {
                     // Previews follow the cursor along the dock at once.
                     Some(p) if p.kind == PanelKind::Previews && p.owner != number => {
@@ -1562,6 +1627,11 @@ impl Dock {
     // -----------------------------------------------------------------------
     // Panels.
 
+    /// How panels should look.
+    fn look(&self) -> Look {
+        Look { dark: self.dark, accent: self.settings.get(Number::Accent) as usize }
+    }
+
     fn panel_kind(&self) -> Option<PanelKind> {
         self.panel.as_ref().map(|p| p.kind)
     }
@@ -1630,7 +1700,7 @@ impl Dock {
         if let Some(old) = self.panel.take().filter(Panel::shown) {
             self.leaving = Some(old); // stays until the new one can take its place
         }
-        let mut panel = Panel::new(self.handles.panel, kind, owner, page, self.metrics.unit, self.dark, room);
+        let mut panel = Panel::new(self.handles.panel, kind, owner, page, self.metrics.unit, self.look(), room);
         panel.instant = instant;
         self.photos += 1;
         let (id, blur, area, m) = (self.photos, 13.0 * self.metrics.unit, panel.area(), self.metrics.monitor);
@@ -1668,7 +1738,7 @@ impl Dock {
         }
         let sizes: Vec<_> = windows.iter().map(|w| (*w, apps::picture_size(self.handles.panel, *w))).collect();
         let room = self.room(number);
-        let kit = Kit::new(&self.gfx, self.metrics.unit, self.dark, &mut self.texts);
+        let kit = Kit::new(&self.gfx, self.metrics.unit, self.look(), &mut self.texts);
         let page = pages::previews(kit, &sizes, room.right - room.left);
         self.bar.open = None;
         self.open_panel(PanelKind::Previews, number, room, page);
@@ -1677,7 +1747,7 @@ impl Dock {
     fn open_menu(&mut self, spot: Spot) {
         let number = if let Spot::Item(n) = spot { n } else { 0 };
         let rows = self.menu_rows(number);
-        let kit = Kit::new(&self.gfx, self.metrics.unit, self.dark, &mut self.texts);
+        let kit = Kit::new(&self.gfx, self.metrics.unit, self.look(), &mut self.texts);
         let page = pages::menu(kit, &rows);
         let owner = if self.items.iter().any(|i| i.number == number && i.app().is_some()) { number } else { 0 };
         self.bar.open = None;
@@ -1710,19 +1780,9 @@ impl Dock {
         if number == u32::MAX {
             return vec![Row::Item("Open".into(), Action::OpenTrash), Row::Line, Row::Item("Empty Trash…".into(), Action::EmptyTrash)];
         }
-        let s = &self.settings;
-        let choice = |names: [&'static str; 3], action: fn(usize) -> Action| names.into_iter().enumerate().map(|(i, n)| (n, action(i))).collect();
         vec![
-            Row::Choice("Size".into(), choice(["Small", "Medium", "Large"], Action::Size), s.size),
-            Row::Choice("Magnify".into(), choice(["Off", "Some", "Full"], Action::Magnify), s.magnify),
-            Row::Choice("Hide".into(), choice(["Never", "Full screen", "Always"], Action::Hide), s.hide),
-            Row::Line,
-            Row::Switch("Mac-style icons".into(), s.tiles, Action::Tiles),
-            Row::Switch("Genie effect".into(), s.genie, Action::Genie),
-            Row::Switch("Replace Windows taskbar".into(), s.replace, Action::Replace),
-            Row::Switch("Windows key opens Launchpad".into(), s.win_key, Action::WinKey),
-            Row::Switch("Trash in the dock".into(), s.trash, Action::Trash),
-            Row::Switch("Start with Windows".into(), settings::starts_with_windows(), Action::Startup),
+            Row::Item("Dock Settings…".into(), Action::Settings(Section::Dock)),
+            Row::Item("Choose Apps…".into(), Action::Settings(Section::Apps)),
             Row::Line,
             Row::Item("Quit Glass Dock".into(), Action::Quit),
         ]
@@ -1733,7 +1793,7 @@ impl Dock {
         let c = &mut self.controls;
         (c.net, c.volume, c.battery) = (self.status.net, self.status.volume, self.status.battery);
         let found = if kind == PanelKind::Search { self.results() } else { Vec::new() };
-        let kit = Kit::new(&self.gfx, self.metrics.unit, self.dark, &mut self.texts);
+        let kit = Kit::new(&self.gfx, self.metrics.unit, self.look(), &mut self.texts);
         match kind {
             PanelKind::Sound => pages::sound(kit, self.status.volume),
             PanelKind::Search => pages::search(kit, &self.query, &found),
@@ -1746,9 +1806,9 @@ impl Dock {
     /// Shows what has changed in the Control Centre or the column.
     fn refresh_panel(&mut self) {
         let Some(kind) = self.panel_kind().filter(|k| k.is_live()) else { return };
-        let page = self.live_page(kind);
+        let (look, page) = (self.look(), self.live_page(kind));
         if let (Some(panel), Ok(page)) = (&mut self.panel, page) {
-            panel.set_theme(self.dark);
+            panel.set_theme(look);
             panel.set_page(page);
         }
     }
@@ -1789,7 +1849,7 @@ impl Dock {
 
     fn fetch_notes(&self) {
         let Some(post) = self.post.clone() else { return };
-        let tiles = self.settings.tiles;
+        let tiles = self.settings.is(Switch::Tiles);
         beside_waiting(move || {
             let mut list = notes::read();
             for note in list.iter_mut().flatten().filter(|_| tiles) {
@@ -1821,6 +1881,7 @@ impl Dock {
                 self.brightness.0 = Some(percent);
                 self.set_brightness();
             }
+            Slider::Setting(_) => {} // only in the settings window
         }
         self.refresh_panel();
     }
@@ -1841,7 +1902,6 @@ impl Dock {
     }
 
     fn act(&mut self, action: Action) {
-        let changes_look = matches!(action, Action::Size(_) | Action::Magnify(_) | Action::Hide(_) | Action::Tiles | Action::Replace | Action::Genie | Action::Startup | Action::WinKey | Action::Trash);
         match action {
             Action::Nothing | Action::Slide(_) => return,
             Action::Show(window) => {
@@ -1872,31 +1932,21 @@ impl Dock {
                 self.close_panel();
                 self.unpin(number);
             }
-            Action::Size(n) => self.settings.size = n,
-            Action::Magnify(n) => self.settings.magnify = n,
-            Action::Hide(n) => {
-                self.settings.hide = n;
-                self.away = false;
-                self.shown.to = 1.0;
+            Action::Settings(section) => self.open_app(Some(section)),
+            Action::Flip(what) => self.flip(what),
+            Action::Choose(which, value) => {
+                self.change(which, value);
+                self.changed(which);
             }
-            Action::Tiles => {
-                self.settings.tiles ^= true;
-                let all: Vec<_> = self.items.iter().filter_map(|i| Some((i.number, i.app()?.windows.first().copied()))).collect();
-                for (number, window) in all {
-                    self.fetch(number, window);
-                }
-                self.launch.forget_icons();
-                self.load_app_icons();
+            Action::Dark(on) if on != self.dark => self.act(Action::DarkMode),
+            Action::Dark(_) => {}
+            Action::Startup => {
+                settings::set_start_with_windows(!settings::starts_with_windows());
+                self.startup = settings::starts_with_windows();
             }
-            Action::Replace => self.settings.replace ^= true,
-            Action::Genie => self.settings.genie ^= true,
-            Action::Startup => settings::set_start_with_windows(!settings::starts_with_windows()),
-            Action::WinKey => self.settings.win_key ^= true,
-            Action::Trash => {
-                self.settings.trash ^= true;
-                self.show_trash();
-                self.make_pictures();
-            }
+            Action::Shift(number, by) => self.shift(number, by),
+            Action::Reset => self.reset(),
+            Action::CloseSettings | Action::MinimizeSettings => self.act_app(action),
             Action::Quit => self.quit = true,
 
             Action::Radio(kind) => {
@@ -2003,11 +2053,6 @@ impl Dock {
             }
             other => self.act_top(other),
         }
-        if changes_look {
-            self.settings.save();
-            self.close_panel();
-            self.arrange();
-        }
     }
 
     fn remove_notes(&mut self, which: std::ops::Range<usize>) {
@@ -2033,6 +2078,7 @@ impl Dock {
             || self.leaving.as_ref().is_some_and(|p| p.moving() || p.gone())
             || self.bar.moving()
             || self.launch.moving()
+            || self.app.moving()
             || [&self.wave_at, &self.wave_on, &self.shown, &self.ink].iter().any(|s| s.moving())
             || self.items.iter().any(|i| {
                 i.hop.is_some() || [&i.room, &i.shift, &i.press, &i.dot, &i.tag].iter().any(|s| s.moving())
@@ -2085,6 +2131,10 @@ impl Dock {
 
     /// One image: move, draw, show.
     pub fn frame(&mut self, dt: f32) {
+        if std::mem::take(&mut self.unfit) {
+            let m = self.metrics;
+            self.fit(Metrics { roomy: true, ..Metrics::new(m.unit, m.monitor, m.ground, &self.settings) });
+        }
         self.step(dt);
         self.update_touch();
         let mut ok = true;
@@ -2105,6 +2155,10 @@ impl Dock {
             if new {
                 self.raise();
             }
+        }
+        if self.app.moving() {
+            let facts = self.facts();
+            ok &= self.app.frame(&self.gfx, dt, &facts, self.launch.back());
         }
         if let Some(surface) = &self.surface {
             self.draw(surface.target(), false);
@@ -2142,10 +2196,14 @@ impl Dock {
         let mix = |a: f32, b: f32| a + (b - a) * light;
         // Over an app the glass is a little stronger, as text can lie behind it.
         let strong = if behind.photo { 0.20 } else { 0.0 };
+        // Up to the middle of the slider it becomes stronger, then frosted.
+        let frost = self.settings.get(Number::Glass) as f32 / 50.0;
+        let usual = mix(0.24, 0.30) + strong;
+        let strength = if frost <= 1.0 { 0.02 + (usual - 0.02) * frost } else { usual + (0.82 - usual) * (frost - 1.0) };
         let look = GlassLook {
             radius: m.glass_height() * 0.36,
             opacity: 1.0,
-            tint: [mix(0.05, 1.0), mix(0.06, 1.0), mix(0.08, 1.0), mix(0.24, 0.30) + strong],
+            tint: [mix(0.05, 1.0), mix(0.06, 1.0), mix(0.08, 1.0), strength],
             rim: 1.0,
             shadow: 0.30,
             glow: self.cursor.map_or((0.0, 0.0, 0.0), |(x, y)| (x, y, 0.8)),
@@ -2237,7 +2295,7 @@ impl Dock {
             net: Net::Wifi(4),
             volume: Some(Volume { level: 0.6, muted: false }),
             battery: Some(Battery { percent: 82, charging: false }),
-            time: ("9:41".into(), status::clock().1),
+            time: [status::clock()[0].clone(), status::clock()[1].clone(), "9:41".into()],
         };
         self.named = Front { name: "File Explorer".into(), window: 1, item: 1, ..Default::default() };
         self.update_bar();
@@ -2250,9 +2308,9 @@ impl Dock {
         self.bar.open = part;
         let page = if kind == PanelKind::Menu {
             let rows = part.map_or_else(|| self.menu_rows(owner), |p| menus::rows(p, &self.named, self.status.battery));
-            pages::menu(Kit::new(&self.gfx, self.metrics.unit, self.dark, &mut self.texts), &rows)?
+            pages::menu(Kit::new(&self.gfx, self.metrics.unit, self.look(), &mut self.texts), &rows)?
         } else if kind == PanelKind::Ask {
-            pages::ask(Kit::new(&self.gfx, self.metrics.unit, self.dark, &mut self.texts), crate::system::Power::Restart)?
+            pages::ask(Kit::new(&self.gfx, self.metrics.unit, self.look(), &mut self.texts), crate::system::Power::Restart)?
         } else {
             self.live_page(kind)?
         };
@@ -2262,7 +2320,7 @@ impl Dock {
             None if kind == PanelKind::Ask => self.room_in_the_middle(0.3),
             None => self.room(owner),
         };
-        let mut panel = Panel::new(self.handles.panel, kind, owner, page, self.metrics.unit, self.dark, room);
+        let mut panel = Panel::new(self.handles.panel, kind, owner, page, self.metrics.unit, self.look(), room);
         panel.pretend(&self.gfx, strip, hot);
         Ok(panel)
     }

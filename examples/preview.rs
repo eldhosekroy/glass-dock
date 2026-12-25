@@ -2,8 +2,10 @@
 //!
 //!     cargo run --release --example preview -- out.png scene[,scene...] [wallpaper.jpg]
 //!
-//! Scenes: rest, wave, menu, settings, control, wifi, sound, notes, search, ask,
-//! launch, find, and logo, app, file, edit, view, window for the menu bar.
+//! Scenes: rest, wave, menu, dock, control, wifi, sound, notes, search, ask,
+//! launch, find, and logo, app, file, edit, view, window for the menu bar. The
+//! settings window is app-look, app-dock, app-apps, app-bar, app-launch and
+//! app-general; "app-bar:200" is scrolled down.
 //! "file&notes" shows two panels at once, and with a "+" at the end a scene is
 //! drawn in light mode. Everything on the panels is made up.
 
@@ -14,7 +16,8 @@ use glass_dock::gfx::Picture;
 use glass_dock::icons::{self, Icon};
 use glass_dock::notes::Note;
 use glass_dock::panel::PanelKind;
-use glass_dock::settings::Settings;
+use glass_dock::prefs::Section;
+use glass_dock::settings::{Number, Settings};
 use glass_dock::system::{Media, Network, Networks, Power, Radios};
 use glass_dock::ui::Action;
 use glass_dock::wallpaper::{self, Area, Loaded, Wanted};
@@ -52,11 +55,23 @@ fn lay(on: &mut [u8], px: &[u8], w: i32, at: (i32, i32)) {
     }
 }
 
+/// Rounds the corners of a window, which Windows does on the screen.
+fn round(px: &mut [u8], on: Area, radius: f32) {
+    let beyond = |at: i32, size: i32| (radius - (at as f32 + 0.5).min(size as f32 - at as f32 - 0.5)).max(0.0);
+    for (i, p) in px.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i as i32 % on.w, i as i32 / on.w);
+        let seen = (radius + 0.5 - beyond(x, on.w).hypot(beyond(y, on.h))).clamp(0.0, 1.0);
+        p.iter_mut().for_each(|c| *c = (*c as f32 * seen) as u8);
+    }
+}
+
 fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
     let (scene, light) = (scene.trim_end_matches('+'), scene.ends_with('+'));
-    let settings = Settings { hide: 1, tiles: true, ..Settings::load() };
+    let mut settings = Settings::load();
+    settings.reset();
+    settings.set(Number::Icon, 30);
     let none = HWND::default;
-    let mut dock = Dock::new(Handles { hub: none(), show: none(), touch: none(), panel: none(), bar: none(), launch: none() }, None, settings.clone())?;
+    let mut dock = Dock::new(Handles { hub: none(), show: none(), touch: none(), panel: none(), bar: none(), launch: none(), app: none() }, None, settings.clone())?;
     let metrics = Metrics::new(1.25, MONITOR, 1200, &settings);
     dock.dark = !light;
     dock.fit(metrics);
@@ -110,7 +125,7 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
 
     // The Launchpad and the search show the real apps, without looking them up in
     // the user's own folders.
-    if ["launch", "find", "search"].iter().any(|s| scene.contains(s)) {
+    if ["launch", "find", "search", "app-apps"].iter().any(|s| scene.contains(s)) {
         let (launch, gfx, _) = dock.launchpad();
         launch.set_apps(apps::installed());
         for (i, places) in launch.missing().into_iter().take(80) {
@@ -122,7 +137,22 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
 
     let mut panels = Vec::new();
     let mut open = false;
+    let mut app = None;
     for part in scene.split('&') {
+        if let Some(page) = part.strip_prefix("app-") {
+            let (page, down) = page.split_once(':').unwrap_or((page, "0"));
+            let section = match page {
+                "dock" => Section::Dock,
+                "apps" => Section::Apps,
+                "bar" => Section::Bar,
+                "launch" => Section::Launch,
+                "general" => Section::General,
+                _ => Section::Look,
+            };
+            let logo = upload(&dock, icons::load(&std::fs::canonicalize("logo/GlassDock.ico").unwrap().to_string_lossy().replace(r"\\?\", "")).ok());
+            app = Some(dock.pretend_app(section, "", down.parse().unwrap_or(0.0), logo));
+            continue;
+        }
         let title = |i| (PanelKind::Menu, 0, Some(Part::Menu(i)), None);
         let (kind, owner, from, hot) = match part {
             "wave" => {
@@ -141,7 +171,7 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
             }
             "ask" => (PanelKind::Ask, 0, None, Some(Action::Do(Power::Restart))),
             "menu" => (PanelKind::Menu, numbers[0], None, Some(Action::Open(numbers[0]))),
-            "settings" => (PanelKind::Menu, 0, Some(Part::Logo), Some(Action::Genie)),
+            "dock" => (PanelKind::Menu, 0, None, Some(Action::Settings(Section::Dock))),
             "control" => (PanelKind::Control, 0, Some(Part::Control), None),
             "wifi" => {
                 dock.controls.alone = true;
@@ -176,6 +206,13 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
     let (target, read) = dock.gfx().hidden(on.w as u32, on.h as u32)?;
     dock.draw(&target, false);
     lay(&mut image, &read(dock.gfx())?, on.w, (on.x, on.y));
+    if let Some(on) = app {
+        let (target, read) = dock.gfx().hidden(on.w as u32, on.h as u32)?;
+        dock.draw_app(&target);
+        let mut px = read(dock.gfx())?;
+        round(&mut px, on, 10.0);
+        lay(&mut image, &px, on.w, (on.x, on.y));
+    }
     for panel in panels {
         let on = panel.area();
         let (target, read) = dock.gfx().hidden(on.w as u32, on.h as u32)?;

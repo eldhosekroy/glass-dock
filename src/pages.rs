@@ -22,49 +22,37 @@ pub enum Row {
     Keys(&'static str, &'static [VIRTUAL_KEY]),
     /// Only information.
     Note(String),
-    Switch(String, bool, Action),
-    /// A name, and what can be chosen. The chosen one is marked.
-    Choice(String, Vec<(&'static str, Action)>, usize),
     Line,
 }
 
 pub fn menu(mut k: Kit, rows: &[Row]) -> Result<Page> {
     let (u, t) = (k.u, k.theme);
-    let segment = |p: &Picture| p.w + 18.0 * u;
     // First everything is measured, then the widest row decides.
     let mut widest = 160.0 * u;
     let mut texts = Vec::new();
     for row in rows {
-        let (name, parts, extra) = match row {
-            Row::Line => (None, Vec::new(), 0.0),
-            Row::Item(name, _) => (Some(k.text(name, 13.0, 400, 280.0 * u)?), Vec::new(), 0.0),
-            Row::Note(name) => (Some(k.text(name, 12.0, 500, 280.0 * u)?), Vec::new(), 0.0),
+        let (name, keys, extra) = match row {
+            Row::Line => (None, None, 0.0),
+            Row::Item(name, _) => (Some(k.text(name, 13.0, 400, 280.0 * u)?), None, 0.0),
+            Row::Note(name) => (Some(k.text(name, 12.0, 500, 280.0 * u)?), None, 0.0),
             Row::Keys(name, keys) => {
                 let keys = k.text(&menus::key_names(keys), 12.0, 400, 120.0 * u)?;
                 let extra = keys.w + 30.0 * u;
-                (Some(k.text(name, 13.0, 400, 280.0 * u)?), vec![keys], extra)
-            }
-            Row::Switch(name, ..) => (Some(k.text(name, 13.0, 400, 280.0 * u)?), Vec::new(), 58.0 * u),
-            Row::Choice(name, all, _) => {
-                let name = k.text(name, 13.0, 400, 280.0 * u)?;
-                let parts = all.iter().map(|(p, _)| k.text(p, 12.0, 500, 120.0 * u)).collect::<Result<Vec<_>>>()?;
-                let extra = parts.iter().map(segment).sum::<f32>() + 22.0 * u;
-                (Some(name), parts, extra)
+                (Some(k.text(name, 13.0, 400, 280.0 * u)?), Some(keys), extra)
             }
         };
         widest = widest.max(name.as_ref().map_or(0.0, |n| n.w) + extra);
-        texts.push((name, parts));
+        texts.push((name, keys));
     }
     let (inset, w) = (6.0 * u, widest + 36.0 * u);
     let height = |row: &Row| match row {
         Row::Line => 11.0 * u,
-        Row::Item(..) | Row::Keys(..) | Row::Note(_) => 25.0 * u,
-        _ => 33.0 * u,
+        _ => 25.0 * u,
     };
     let h = rows.iter().map(height).sum::<f32>() + 2.0 * inset;
     k.glass(Rect::new(0.0, 0.0, w, h), 14.0);
     let mut y = inset;
-    for (row, (name, parts)) in rows.iter().zip(texts) {
+    for (row, (name, shown)) in rows.iter().zip(texts) {
         let area = Rect::new(inset, y, w - 2.0 * inset, height(row));
         y += area.h();
         let x = area.l + 11.0 * u;
@@ -76,32 +64,12 @@ pub fn menu(mut k: Kit, rows: &[Row]) -> Result<Page> {
             (Row::Keys(_, keys), Some(name)) => {
                 let spot = k.spot(area, 9.0, Action::Press(keys), Lit::Accent);
                 k.row_text(name, x, area.cy(), t.ink, spot);
-                if let Some(keys) = parts.into_iter().next() {
+                if let Some(keys) = shown {
                     let x = area.r - 11.0 * u - keys.w;
                     k.row_text(keys, x, area.cy(), t.dim, spot);
                 }
             }
             (Row::Note(_), Some(name)) => k.left(name, x, area.cy(), t.dim),
-            (Row::Switch(_, on, action), Some(name)) => {
-                k.spot(area, 9.0, *action, Lit::Glow);
-                k.left(name, x, area.cy(), t.ink);
-                k.switch(area.r - 9.0 * u, area.cy(), *on);
-            }
-            (Row::Choice(_, all, chosen), Some(name)) => {
-                k.left(name, x, area.cy(), t.ink);
-                let whole = parts.iter().map(segment).sum::<f32>();
-                let mut x = area.r - 6.0 * u - whole;
-                k.plain(Rect::around(x + whole / 2.0, area.cy(), whole, 25.0 * u), 8.0, t.cell);
-                for (i, (part, (_, action))) in parts.into_iter().zip(all).enumerate() {
-                    let cell = Rect::around(x + segment(&part) / 2.0, area.cy(), segment(&part), 25.0 * u).grow(-2.0 * u);
-                    if i == *chosen {
-                        k.plain(cell, 6.5, if t.dark { [1.0, 1.0, 1.0, 0.26] } else { [1.0, 1.0, 1.0, 0.95] });
-                    }
-                    k.spot(cell, 6.5, *action, if i == *chosen { Lit::No } else { Lit::Glow });
-                    x += segment(&part);
-                    k.middle(part, cell.cx(), cell.cy(), t.ink);
-                }
-            }
             _ => k.plain(Rect::new(area.l + 11.0 * u, area.cy().round(), area.w() - 22.0 * u, 1.0), 0.0, t.line),
         }
     }
@@ -353,7 +321,7 @@ pub fn wifi(mut k: Kit, c: &Controls) -> Result<Page> {
     k.left(title, x, head / 2.0, t.ink);
     if c.radios.wifi.is_some() {
         k.spot(Rect::new(w - 54.0 * u, head / 2.0 - 13.0 * u, 42.0 * u, 26.0 * u), 13.0, Action::Radio(Kind::Wifi), Lit::No);
-        k.switch(w - 16.0 * u, head / 2.0, on);
+        k.switch(w - 16.0 * u, head / 2.0, on as u32 as f32);
     }
     let rule = |k: &mut Kit, y: f32| k.plain(Rect::new(16.0 * u, y.round(), w - 32.0 * u, 1.0), 0.0, t.line);
     rule(&mut k, head);

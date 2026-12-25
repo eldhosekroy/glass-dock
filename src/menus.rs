@@ -6,6 +6,7 @@
 use crate::apps;
 use crate::bar::Part;
 use crate::pages::Row;
+use crate::prefs::Section;
 use crate::status::Battery;
 use crate::system::Power;
 use crate::ui::Action;
@@ -22,6 +23,8 @@ pub struct Front {
     /// Its item on the dock. 0 = none.
     pub item: u32,
     pub pinned: bool,
+    /// It is the dock's own settings window.
+    pub own: bool,
     /// A command line, where Ctrl + C means something else.
     pub console: bool,
 }
@@ -56,7 +59,10 @@ pub fn rows(part: Part, front: &Front, battery: Option<Battery>) -> Vec<Row> {
             Row::Line,
             item("System Settings…", Action::Uri("ms-settings:")),
             item("App Store…", Action::Uri("ms-windows-store:")),
-            item("Dock & Menu Bar…", Action::Settings),
+            Row::Line,
+            item("Glass Dock Settings…", Action::Settings(Section::Look)),
+            item("Dock…", Action::Settings(Section::Dock)),
+            item("Menu Bar…", Action::Settings(Section::Bar)),
             Row::Line,
             item("Force Quit…", Action::Uri("taskmgr.exe")),
             Row::Line,
@@ -118,7 +124,9 @@ pub fn rows(part: Part, front: &Front, battery: Option<Battery>) -> Vec<Row> {
         ],
         Part::Menu(3) => {
             let mut rows = Vec::new();
-            if front.window != 0 {
+            if front.own {
+                rows.push(item("Minimise", Action::MinimizeSettings));
+            } else if front.window != 0 {
                 let zoom = if apps::is_maximized(front.window) { "Restore" } else { "Zoom" };
                 rows.extend([
                     item("Minimise", Action::Minimize(front.window)),
@@ -160,6 +168,9 @@ pub fn rows(part: Part, front: &Front, battery: Option<Battery>) -> Vec<Row> {
 }
 
 fn app(front: &Front) -> Vec<Row> {
+    if front.own {
+        return vec![item("Close Settings", Action::CloseSettings), Row::Line, item("Quit Glass Dock", Action::Quit)];
+    }
     let mut rows = Vec::new();
     if front.item != 0 {
         rows.push(item("New Window", Action::Open(front.item)));
@@ -216,6 +227,14 @@ mod tests {
                 assert!(!matches!(action, Action::Close(_) | Action::CloseAll(_) | Action::Minimize(_) | Action::Zoom(_)), "{part:?}: {action:?}");
             }
         }
+    }
+
+    /// "Quit" with the name of the dock has to quit the dock, not only a window.
+    #[test]
+    fn its_own_window_has_its_own_menu() {
+        let own = Front { name: "Glass Dock".into(), window: 5, item: 3, own: true, ..Default::default() };
+        assert_eq!(actions(Part::App, &own), [Action::CloseSettings, Action::Quit]);
+        assert!(!actions(Part::Menu(3), &own).contains(&Action::Zoom(5)));
     }
 
     #[test]

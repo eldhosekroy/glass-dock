@@ -1,15 +1,15 @@
 //! A liquid glass dock in place of the Windows taskbar.
 //!
-//! Six windows: a hidden one that listens for Windows' messages, one that shows
+//! Seven windows: a hidden one that listens for Windows' messages, one that shows
 //! the dock and lets every click through, an invisible one that takes clicks
-//! exactly where the dock is, one for menus and previews, the menu bar, and the
-//! Launchpad. All of them only note down what happened; the loop at the end
+//! exactly where the dock is, one for menus and previews, the menu bar, the
+//! Launchpad, and the settings. All of them only note down what happened; the loop at the end
 //! passes it on to the dock and draws. When nothing moves, it sleeps.
 
 #![windows_subsystem = "windows"]
 
 use glass_dock::dock::{Dock, Handles};
-use glass_dock::settings::Settings;
+use glass_dock::settings::{Settings, Switch};
 use glass_dock::taskbar::{self, HUB_CLASS};
 use glass_dock::wallpaper::themes_folder;
 use glass_dock::work::{Button, Event, From, Post, WM_WAKE};
@@ -37,8 +37,20 @@ thread_local! {
     static SHELL: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
     /// How the window in front lay on the screen last time.
     static POSTURE: Cell<(isize, (bool, bool, bool))> = const { Cell::new((0, (false, false, false))) };
-    /// The cursor is on the dock, on the panel, on the menu bar, on the Launchpad.
-    static INSIDE: Cell<[bool; 4]> = const { Cell::new([false; 4]) };
+    /// The cursor is on the dock, the panel, the menu bar, the Launchpad, the settings.
+    static INSIDE: Cell<[bool; 5]> = const { Cell::new([false; 5]) };
+}
+
+/// Another copy was started: the settings should open.
+const WM_OPEN: u32 = WM_APP + 4;
+
+/// Why the dock has ended.
+enum End {
+    Quit,
+    /// The graphics device is gone.
+    Again,
+    /// It never ran, as another copy already does.
+    Other,
 }
 
 fn push(event: Event) {
@@ -61,11 +73,14 @@ fn main() {
         again => {
             let again = again == Some("--again");
             let result = unsafe { run(again) };
+            if let Ok(End::Other) = result {
+                return; // the taskbar belongs to the other copy
+            }
             // Whatever happened, the taskbar comes back.
             taskbar::restore();
             match result {
-                Ok(true) => start_again(),
-                Ok(false) => {}
+                Ok(End::Again) => start_again(),
+                Ok(_) => {}
                 Err(error) => unsafe {
                     let text = HSTRING::from(format!("Glass Dock could not start.\n\n{error}"));
                     MessageBoxW(None, &text, w!("Glass Dock"), MB_ICONERROR);
@@ -81,14 +96,18 @@ fn start_again() {
     }
 }
 
-/// Runs the dock. Returns true if it should start again, because the graphics
-/// device is gone.
-unsafe fn run(again: bool) -> Result<bool> {
+/// Runs the dock until it is closed.
+unsafe fn run(again: bool) -> Result<End> {
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let one = CreateMutexW(None, false, if glass_dock::TRIAL { w!("GlassDockTrialRuns") } else { w!("GlassDockRuns") })?;
     let patience = if again { 4000 } else { 0 };
     if !matches!(WaitForSingleObject(one, patience), WAIT_OBJECT_0 | WAIT_ABANDONED) {
-        return Ok(false); // it is already running
+        // It is already running, so this opens its window.
+        if let Ok(hub) = FindWindowW(HUB_CLASS, None) {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = PostMessageW(hub, WM_OPEN, WPARAM(0), LPARAM(0));
+        }
+        return Ok(End::Other);
     }
     CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
 
@@ -98,7 +117,7 @@ unsafe fn run(again: bool) -> Result<bool> {
     let (hub, show) = (handles.hub, handles.show);
     let post = Post::new(sender, hub);
     let mut dock = Dock::new(handles, Some(post), Settings::load())?;
-    let mut guard = dock.settings.replace.then(taskbar::start_guard).flatten();
+    let mut guard = dock.settings.is(Switch::Replace).then(taskbar::start_guard).flatten();
     dock.start();
     dock.fetch_all();
     let _hooks = watch_windows(hub);
@@ -114,12 +133,20 @@ unsafe fn run(again: bool) -> Result<bool> {
         let mut message = MSG::default();
         while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
             if message.message == WM_QUIT {
-                return Ok(false);
+                return Ok(End::Quit);
             }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        while let Ok(event) = events.try_recv() {
+        while let Ok(mut event) = events.try_recv() {
+            if let Event::Front(window) = &mut event {
+                // Windows reports this in several ways. A late report about an
+                // older window must not count, so this looks for itself.
+                let now = GetForegroundWindow();
+                if !now.is_invalid() {
+                    *window = now.0 as isize;
+                }
+            }
             match event {
                 Event::Explorer => tray_hook = watch_taskbar(),
                 Event::Front(window) => front_hook = watch_moves(HWND(window as _)).or(front_hook),
@@ -128,12 +155,12 @@ unsafe fn run(again: bool) -> Result<bool> {
             dock.handle(event);
         }
         if dock.broken {
-            return Ok(true);
+            return Ok(End::Again);
         }
         if dock.quit {
-            return Ok(false);
+            return Ok(End::Quit);
         }
-        if dock.settings.replace && guard.is_none() {
+        if dock.settings.is(Switch::Replace) && guard.is_none() {
             guard = taskbar::start_guard();
         }
 
@@ -197,6 +224,9 @@ unsafe fn create_windows() -> Result<Handles> {
     class(w!("GlassDockPanel"), Some(panel_proc));
     class(w!("GlassDockBar"), Some(bar_proc));
     class(w!("GlassDockLaunch"), Some(launch_proc));
+    // The settings also show up beside other apps, so they need an icon.
+    let icon = LoadIconW(instance, PCWSTR(1 as _)).unwrap_or_default();
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(app_proc), hInstance: instance, lpszClassName: w!("GlassDockApp"), hCursor: arrow, hIcon: icon, ..Default::default() });
     let create = |name: PCWSTR, title: PCWSTR, style: WINDOW_EX_STYLE| {
         CreateWindowExW(style, name, title, WS_POPUP, 0, 0, 1, 1, None, None, instance, None)
     };
@@ -209,6 +239,10 @@ unsafe fn create_windows() -> Result<Handles> {
         panel: create(w!("GlassDockPanel"), w!("Glass Dock"), quiet)?,
         bar: create(w!("GlassDockBar"), w!("Glass Dock"), quiet)?,
         launch: create(w!("GlassDockLaunch"), w!("Glass Dock"), quiet)?,
+        app: CreateWindowExW(
+            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP, w!("GlassDockApp"), w!("Glass Dock"),
+            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, 1, 1, None, None, instance, None,
+        )?,
     };
     Ok(handles)
 }
@@ -302,6 +336,7 @@ unsafe extern "system" fn hub_proc(window: HWND, message: u32, w: WPARAM, l: LPA
         Dock::WM_SPACE if w.0 == FULL_SCREEN => push(Event::Cover),
         Dock::WM_TRASH => push(Event::TrashChanged),
         WM_HOTKEY => push(Event::WinKey),
+        WM_OPEN => push(Event::AppOpen),
         m if m == shell && shell != 0 => match w.0 as u32 {
             HSHELL_WINDOWACTIVATED | 0x8004 => push(Event::Front(l.0)),
             0x8006 => push(Event::Attention(l.0)),
@@ -352,6 +387,33 @@ unsafe extern "system" fn launch_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_ACTIVATE if w.0 as u32 & 0xffff == WA_INACTIVE => push(Event::LaunchInactive(l.0)),
         _ => {
             return match mouse(From::Launch, window, message, w, l) {
+                Some(result) => result,
+                None => DefWindowProcW(window, message, w, l),
+            }
+        }
+    }
+    LRESULT(0)
+}
+
+unsafe extern "system" fn app_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match message {
+        // It draws its own frame, so all of it is contents.
+        WM_NCCALCSIZE if w.0 != 0 => {}
+        WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
+        WM_KEYDOWN => push(Event::Key(From::App, w.0 as u16)),
+        WM_CHAR => write(From::App, w),
+        WM_CLOSE => push(Event::AppClose),
+        WM_ACTIVATE => {
+            let on = w.0 as u32 & 0xffff != WA_INACTIVE;
+            push(Event::AppActive(on));
+            if on {
+                push(Event::Front(window.0 as isize));
+            }
+            return DefWindowProcW(window, message, w, l);
+        }
+        WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
+        _ => {
+            return match mouse(From::App, window, message, w, l) {
                 Some(result) => result,
                 None => DefWindowProcW(window, message, w, l),
             }

@@ -2,15 +2,28 @@
 
 # Glass Dock
 
-Makes Windows 11 look and work like a MacBook. A dock of liquid glass takes the place of the taskbar, a menu bar at the top shows Wi-Fi, battery and time, and a Launchpad takes the place of the Start menu. Icons swell under the cursor and hop when an app starts, and windows pour into the dock when you minimise them. Control Centre, Wi-Fi list, search, calendar and notifications come in the same glass.
+Makes Windows 11 look and work like a MacBook. A dock of liquid glass takes the place of the taskbar, a clear menu bar at the top shows Wi-Fi, battery and time, and a Launchpad takes the place of the Start menu. Icons swell under the cursor and hop when an app starts, and windows pour into the dock when you minimise them. Control Centre, Wi-Fi list, search, calendar and notifications come in the same glass, and everything can be adjusted in the Glass Dock app.
 
-![The menu bar with a menu and the notifications, and the dock](Preview.png)
+![The settings window, the menu bar and the dock](Preview.png)
 
-*Drawn with made-up data. In use, one panel is open at a time.*
+*Drawn with made-up data.*
 
 ## Use it
 
-Double-click `GlassDock.exe`. The Windows taskbar slides away, and the menu bar and the dock appear, with the apps you had pinned to the taskbar.
+Double-click `GlassDock.exe`. The Windows taskbar slides away, and the menu bar and the dock appear, with the apps you had pinned to the taskbar. The first time, the settings open as well.
+
+**The Glass Dock app** holds all settings. Open it like any other app, from the Launchpad, the Start menu or by double-clicking `GlassDock.exe` again, or choose *Glass Dock Settings…* from the logo at the top left. Every change shows at once.
+
+| | |
+|---|---|
+| **Appearance** | Light or dark mode, accent colour, how clear or frosted the dock's glass is, Mac-style icons |
+| **Dock** | Size, magnification, space between icons, when it hides, genie effect, hopping icons, window previews, Trash |
+| **Apps in the Dock** | Add, remove and sort apps. Type to search for one. |
+| **Menu Bar** | From fully clear to frosted, and what is shown in it: menus, sound, battery, percentage, Wi-Fi, search, Control Centre, arrow, day and date |
+| **Launchpad** | Windows key, how many apps are side by side and in rows |
+| **General** | Start with Windows, replace the taskbar, show in the Start menu, reset, quit |
+
+It also works without a mouse: the arrow keys change the page, Tab and Enter choose, Left and Right move a slider, and Ctrl + W closes the window.
 
 **The dock**
 
@@ -21,9 +34,9 @@ Double-click `GlassDock.exe`. The Windows taskbar slides away, and the menu bar 
 | **Right-click an app** | Its windows, *New window*, *Keep in Dock*, *Close* |
 | **Drag an app** | Moves it. Drag a pinned app up and out of the dock to remove it. |
 | **First icon** | Launchpad |
-| **Right-click an empty part** | Settings: size, magnifying, hiding, Mac-style icons, genie effect, replace the taskbar, Windows key, Trash in the dock, start with Windows, quit |
+| **Right-click an empty part** | Settings of the dock, choose its apps, quit |
 
-**The menu bar**, from left to right
+**The menu bar** is fully clear, so your wallpaper reaches the top of the screen. Its text turns dark or light to suit what is behind it. From left to right:
 
 | | |
 |---|---|
@@ -39,7 +52,7 @@ Double-click `GlassDock.exe`. The Windows taskbar slides away, and the menu bar 
 
 **The Launchpad** opens with the first icon of the dock or with the **Windows key**. Start typing to find an app, and press Enter to open it. Turn the wheel, drag, or press Page Up and Page Down to see more pages. Right-click an app to keep it in the dock. Escape, or a click beside the apps, closes it. Shortcuts such as Windows + E still work, and Ctrl + Esc still opens Windows' own Start menu.
 
-**It hides by itself** when a window fills the screen or is snapped to a side. Move the cursor to the lower edge to bring it back. The menu bar stays, and only makes room for full-screen videos and presentations. There, keep the cursor at the upper or lower edge for half a second. Under *Hide* in the settings you can also choose *Never* or *Always*.
+**It hides by itself** when a window fills the screen or is snapped to a side. Move the cursor to the lower edge to bring it back. The menu bar stays, and only makes room for full-screen videos and presentations. There, keep the cursor at the upper or lower edge for half a second. With *Hide the dock* in the settings you can also choose *Never* or *Always*.
 
 **In the Wi-Fi list**, one click joins a network this PC already knows. For a new one the dock opens Windows' own list, so your passwords never pass through the dock. Windows only tells apps which networks are nearby while **Location** is switched on; without it, the dock shows the network in use and a button to Windows' list.
 
@@ -55,12 +68,13 @@ Measured with an optimised build on a 14-thread laptop at 1920 x 1200, 60 Hz, pl
 |---|---|
 | Processor, nothing happening | 0.0% of the PC, over 10 seconds on the desktop and 6 hidden under an app |
 | Processor, cursor moving over the dock without a pause | 0.5% of the PC |
+| Processor, dragging a slider in the settings while the dock changes its size | 1.3% of the PC |
 | Processor, opening and closing panels or the Launchpad without a pause | 0.4 to 1.1% of the PC |
-| Memory in Task Manager | 1 to 17 MB at rest; up to 58 MB after starting or using panels and the Launchpad (112 to 130 MB reserved) |
+| Memory in Task Manager | 1 to 17 MB at rest; up to 58 MB after starting or using panels and the Launchpad (112 to 131 MB reserved). 28 MB with the settings open, 1 MB a few seconds after closing them. The first start of a new version, which also opens the settings, took 107 MB for a few seconds. |
 | Smoothness | 60 frames a second: 881 frames of the dock and the Launchpad with none late. The first panel after a start can drop one. |
 | From click to panel | it starts to appear after about 35 milliseconds |
 | Time to appear | 0.3 seconds, or 2 to 6 seconds the first time a new copy runs |
-| File size | 0.8 MB, nothing to install |
+| File size | 0.9 MB, nothing to install |
 
 It draws only while something moves. In between it sleeps, and Windows wakes it when a window opens, the volume changes, and so on.
 
@@ -71,12 +85,14 @@ It draws only while something moves. In between it sleeps, and Windows wakes it 
 - *File*, *Edit*, *View* and *Help* press the usual shortcuts, such as Ctrl + S, in the app in front. Windows apps don't share their own menus, so an app that uses other shortcuts ignores them or does something else.
 - Every app draws the buttons of its own windows, so they stay at the right and look like Windows.
 - Pop-up banners for new notifications are still drawn by Windows. Apps cannot change how they look.
+- Behind the clear menu bar you see the desktop. If you drag a window up there by hand, it shows through as well; a frosted bar covers it better.
+- *Light* and *Dark* switch the mode of Windows and its apps too.
 - The dock reads notifications only while the panel is open, and never stores them.
 - It lives on the main screen only.
 - Badges and flashing icons, such as a count of unread messages, are not shown.
 - It never goes online itself. Settings are kept in the registry under `HKEY_CURRENT_USER\Software\GlassDock`.
 
-**Remove it:** right-click an empty part, turn off **Start with Windows**, choose **Quit Glass Dock**, then delete the file.
+**Remove it:** open the app, and under **General** turn off **Start with Windows** and **Show in the Start menu**. Then press **Quit** there and delete the file.
 
 ## Build it
 
@@ -94,7 +110,7 @@ To see the dock on any picture without starting it:
 cargo run --release --example preview -- out.png "file&notes" C:\path\to\picture.jpg
 ```
 
-Other scenes are `launch`, `search`, `control` and more; `examples/preview.rs` lists them all.
+Other scenes are `app-look`, `launch`, `search`, `control` and more; `examples/preview.rs` lists them all.
 
 A build without `--release` is a trial copy: it has its own settings and leaves the taskbar alone, so it can run next to the real dock.
 
@@ -109,10 +125,14 @@ A build without `--release` is a trial copy: it has its own settings and leaves 
 | `src/dock.rs` | The dock itself: layout, clicks, dragging and drawing |
 | `src/bar.rs`, `src/menus.rs` | The menu bar, and what is in its menus |
 | `src/launch.rs` | The Launchpad |
+| `src/prefs.rs` | The pages of the settings window: add a line here to add a setting |
+| `src/app.rs` | The settings window itself: its frame, scrolling, mouse and keys |
+| `src/dock/app.rs` | What happens when a setting changes |
+| `src/settings.rs` | All settings, with their usual values and limits |
 | `src/dock/top.rs` | What happens when you use the menu bar, the search and the Launchpad |
 | `src/art.rs` | The first icon, the Trash and the symbols the app draws itself |
 | `src/pages.rs` | What is on the panels: menus, previews, Control Centre, Wi-Fi, calendar and notifications |
-| `src/ui.rs` | Colours, switches and sliders of the panels |
+| `src/ui.rs` | Colours, switches and sliders of the panels and the settings |
 | `src/panel.rs` | The window that shows a panel, and how it opens and closes |
 | `src/system.rs`, `src/notes.rs` | Wi-Fi, Bluetooth, brightness, dark mode, music; notifications |
 | `src/scene.rs` | The photo of the screen behind the glass |
@@ -124,4 +144,4 @@ A build without `--release` is a trial copy: it has its own settings and leaves 
 | `src/status.rs` | Clock, battery, network and volume |
 | `src/taskbar.rs` | Hiding the Windows taskbar and bringing it back |
 | `src/main.rs` | The windows, and what wakes the dock |
-| `logo/` | The logo. `GlassDock.ico` is the app icon, which `build.rs` puts into the app. |
+| `logo/` | The logo. `GlassDock.ico` is the app icon, which `build.rs` puts into the app, with its name and version. |

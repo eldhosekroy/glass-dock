@@ -137,14 +137,16 @@ float4 sprite(Out i) : SV_Target {
 }
 
 // ---------------------------------------------------------------------------
-// A plain rounded box. a = corner radius, opacity, brightness of a thin rim
+// A plain rounded box. a = corner radius, opacity, brightness of a thin rim, and
+// the thickness if only the outline is drawn
 
 float4 plain(Out i) : SV_Target {
     float d = box(i.at.xy - shape.xy, shape.zw, a.x);
     float4 col = float4(color.rgb * color.a, color.a);
     float rim = saturate(1 - abs(d + 0.5 * view.z) / view.z) * a.z;
     col = col * (1 - rim) + rim;
-    return col * saturate(0.5 - d) * a.y;
+    float hollow = a.w > 0 ? saturate(d + a.w + 0.5) : 1;
+    return col * saturate(0.5 - d) * hollow * a.y;
 }
 
 // ---------------------------------------------------------------------------

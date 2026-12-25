@@ -1,3 +1,4 @@
+pub mod app;
 pub mod apps;
 pub mod art;
 pub mod bar;
@@ -12,6 +13,7 @@ pub mod motion;
 pub mod notes;
 pub mod pages;
 pub mod panel;
+pub mod prefs;
 pub mod registry;
 pub mod scene;
 pub mod settings;

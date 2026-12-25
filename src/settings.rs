@@ -7,57 +7,177 @@ use crate::taskbar::KEY;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = if crate::TRIAL { "GlassDockTrial" } else { "GlassDock" };
 
+/// What is either on or off. In the same order as `SWITCHES`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Switch {
+    /// Puts icons on rounded tiles, like on a Mac.
+    Tiles,
+    /// Pours windows into the dock when they are minimised from it.
+    Genie,
+    /// Icons hop while their app opens.
+    Hop,
+    /// Shows the windows of the app under the cursor.
+    Previews,
+    /// Shows the Trash at the end of the dock.
+    Trash,
+    // What the menu bar shows.
+    Menus,
+    Sound,
+    Battery,
+    Percent,
+    Wifi,
+    Search,
+    Control,
+    Tray,
+    Weekday,
+    Date,
+    /// The Windows key opens the Launchpad instead of the Start menu.
+    WinKey,
+    /// Hides the Windows taskbar while the dock runs.
+    Replace,
+    /// The app is in the Start menu.
+    Listed,
+}
+
+/// The name in the registry, and what holds at first.
+const SWITCHES: [(&str, bool); 18] = [
+    ("Tiles", true),
+    ("Genie", true),
+    ("Hop", true),
+    ("Previews", true),
+    ("Trash", false),
+    ("BarMenus", true),
+    ("BarSound", true),
+    ("BarBattery", true),
+    ("BarPercent", true),
+    ("BarWifi", true),
+    ("BarSearch", true),
+    ("BarControl", true),
+    ("BarTray", true),
+    ("BarWeekday", true),
+    ("BarDate", true),
+    ("WindowsKey", !crate::TRIAL),
+    ("ReplaceTaskbar", !crate::TRIAL),
+    ("StartMenu", !crate::TRIAL),
+];
+
+/// What has a value. In the same order as `NUMBERS`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Number {
+    /// How large icons are, in units.
+    Icon,
+    /// How much they grow under the cursor, in percent.
+    Magnify,
+    /// Space between icons, in units.
+    Gap,
+    /// 0 = clear glass, 100 = frosted.
+    Glass,
+    /// Behind the menu bar: 0 = nothing, 100 = the blurred wallpaper.
+    Bar,
+    /// When the dock hides: 0 = never, 1 = while a window is in its place, 2 = always.
+    Hide,
+    /// Apps on a page of the Launchpad.
+    Columns,
+    Rows,
+    /// One of `ui::ACCENTS`.
+    Accent,
+}
+
+/// The name in the registry, what holds at first, the least and the most.
+const NUMBERS: [(&str, u32, u32, u32); 9] = [
+    ("IconSize", 37, 24, 64),
+    ("MagnifyBy", 80, 0, 120),
+    ("Gap", 7, 2, 16),
+    ("Glass", 50, 0, 100),
+    ("BarBack", 0, 0, 100),
+    ("Hide", 1, 0, 2),
+    ("Columns", 7, 5, 9),
+    ("Rows", 5, 3, 6),
+    ("Accent", 0, 0, 7),
+];
+
+impl Number {
+    /// The least and the most it can be.
+    pub fn range(self) -> (u32, u32) {
+        let (_, _, least, most) = NUMBERS[self as usize];
+        (least, most)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    /// 0 = small, 1 = medium, 2 = large.
-    pub size: usize,
-    /// How much icons grow under the cursor. 0 = not at all.
-    pub magnify: usize,
-    /// When the dock hides: 0 = never, 1 = while a window fills the screen, 2 = always.
-    pub hide: usize,
-    /// Puts icons on rounded tiles, like on a Mac.
-    pub tiles: bool,
-    /// Hide the Windows taskbar while the dock runs.
-    pub replace: bool,
-    /// Pour windows into the dock when they are minimised from it.
-    pub genie: bool,
-    /// The Windows key opens the Launchpad instead of the Start menu.
-    pub win_key: bool,
-    /// Shows the Trash at the end of the dock.
-    pub trash: bool,
+    switches: [bool; SWITCHES.len()],
+    numbers: [u32; NUMBERS.len()],
     pub pins: Vec<Pin>,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { switches: SWITCHES.map(|s| s.1), numbers: NUMBERS.map(|n| n.1), pins: Vec::new() }
+    }
 }
 
 impl Settings {
     /// The first time, the dock starts with what is pinned to the taskbar.
     pub fn load() -> Settings {
-        let on = |name, default: bool| read_number(KEY, name).map_or(default, |v| v != 0);
-        let choice = |name, default: u32| read_number(KEY, name).unwrap_or(default).min(2) as usize;
-        Settings {
-            size: choice("Size", 1),
-            magnify: choice("Magnify", 2),
-            // "AutoHide" is how version 0.1 stored it.
-            hide: if on("AutoHide", false) && read_number(KEY, "Hide").is_none() { 2 } else { choice("Hide", 1) },
-            tiles: on("Tiles", true),
-            replace: on("ReplaceTaskbar", !crate::TRIAL),
-            genie: on("Genie", true),
-            win_key: on("WindowsKey", !crate::TRIAL),
-            trash: on("Trash", false),
-            pins: read_text(KEY, "Pins").map_or_else(apps::taskbar_pins, |t| apps::read_pins(&t)),
+        let mut now = Settings::default();
+        // Until version 0.3 there were three sizes each, and "AutoHide" is how
+        // version 0.1 stored that.
+        let old = |name: &str, all: [u32; 3]| read_number(KEY, name).and_then(|i| all.get(i as usize).copied());
+        now.set(Number::Icon, old("Size", [30, 37, 46]).unwrap_or(37));
+        now.set(Number::Magnify, old("Magnify", [0, 40, 80]).unwrap_or(80));
+        now.set(Number::Hide, old("AutoHide", [1, 2, 2]).unwrap_or(1));
+        for (value, (name, _)) in now.switches.iter_mut().zip(SWITCHES) {
+            *value = read_number(KEY, name).map_or(*value, |v| v != 0);
         }
+        for (value, (name, _, least, most)) in now.numbers.iter_mut().zip(NUMBERS) {
+            *value = read_number(KEY, name).unwrap_or(*value).clamp(least, most);
+        }
+        now.pins = read_text(KEY, "Pins").map_or_else(apps::taskbar_pins, |t| apps::read_pins(&t));
+        now
     }
 
     pub fn save(&self) {
-        write_number(KEY, "Size", self.size as u32);
-        write_number(KEY, "Magnify", self.magnify as u32);
-        write_number(KEY, "Hide", self.hide as u32);
-        write_number(KEY, "Tiles", self.tiles as u32);
-        write_number(KEY, "ReplaceTaskbar", self.replace as u32);
-        write_number(KEY, "Genie", self.genie as u32);
-        write_number(KEY, "WindowsKey", self.win_key as u32);
-        write_number(KEY, "Trash", self.trash as u32);
+        for (value, (name, _)) in self.switches.iter().zip(SWITCHES) {
+            write_number(KEY, name, *value as u32);
+        }
+        for (value, (name, ..)) in self.numbers.iter().zip(NUMBERS) {
+            write_number(KEY, name, *value);
+        }
         write_text(KEY, "Pins", &apps::save_pins(&self.pins));
     }
+
+    pub fn is(&self, what: Switch) -> bool {
+        self.switches[what as usize]
+    }
+
+    pub fn flip(&mut self, what: Switch) {
+        self.switches[what as usize] ^= true;
+    }
+
+    pub fn get(&self, what: Number) -> u32 {
+        self.numbers[what as usize]
+    }
+
+    pub fn set(&mut self, what: Number, value: u32) {
+        let (least, most) = what.range();
+        self.numbers[what as usize] = value.clamp(least, most);
+    }
+
+    /// The same without the pinned apps, which are many words.
+    pub fn values(&self) -> Settings {
+        Settings { switches: self.switches, numbers: self.numbers, pins: Vec::new() }
+    }
+
+    /// Everything as it was at first, except for the pinned apps.
+    pub fn reset(&mut self) {
+        *self = Settings { pins: std::mem::take(&mut self.pins), ..Default::default() };
+    }
+}
+
+/// Whether this version runs for the first time.
+pub fn is_new() -> bool {
+    read_number(KEY, NUMBERS[0].0).is_none()
 }
 
 fn startup_line() -> String {
@@ -98,5 +218,28 @@ mod tests {
         set_start_from(TEST_KEY, false);
         assert!(!starts_from(TEST_KEY));
         delete_key(TEST_KEY);
+    }
+
+    #[test]
+    fn names_and_values_belong_together() {
+        assert_eq!(SWITCHES[Switch::Listed as usize].0, "StartMenu");
+        assert_eq!(SWITCHES[Switch::Control as usize].0, "BarControl");
+        assert_eq!(NUMBERS[Number::Accent as usize].0, "Accent");
+        assert_eq!(NUMBERS[Number::Hide as usize].0, "Hide");
+        for (name, first, least, most) in NUMBERS {
+            assert!((least..=most).contains(&first), "{name}");
+        }
+        assert_eq!(Number::Accent.range().1 as usize + 1, crate::ui::ACCENTS.len());
+    }
+
+    #[test]
+    fn values_stay_in_range_and_a_reset_keeps_the_pins() {
+        let mut s = Settings { pins: vec![Pin { name: "Notes".into(), ..Default::default() }], ..Default::default() };
+        s.set(Number::Icon, 500);
+        assert_eq!(s.get(Number::Icon), 64);
+        s.flip(Switch::Trash);
+        assert!(s.is(Switch::Trash));
+        s.reset();
+        assert_eq!((s.get(Number::Icon), s.is(Switch::Trash), s.pins.len()), (37, false, 1));
     }
 }

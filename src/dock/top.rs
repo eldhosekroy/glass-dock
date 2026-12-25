@@ -13,7 +13,7 @@ impl Dock {
     // The menu bar.
 
     pub(super) fn update_bar(&mut self) {
-        self.bar.set(&self.gfx, &self.status, &self.named.name, self.settings.replace);
+        self.bar.set(&self.gfx, &self.status, &self.named.name, &self.settings);
         self.dirty = true;
     }
 
@@ -32,6 +32,7 @@ impl Dock {
             owner(&|a| a.id.exe.to_lowercase().ends_with(r"\explorer.exe") || a.id.model.eq_ignore_ascii_case("Microsoft.Windows.Explorer"))
         } else {
             front.window = main;
+            front.own = main == self.app.handle();
             front.console = matches!(apps::class_of(main).as_str(), "CASCADIA_HOSTING_WINDOW_CLASS" | "ConsoleWindowClass");
             let id = apps::id_of(main);
             owner(&|a| a.windows.contains(&main)).or_else(|| owner(&|a| id.as_ref().is_some_and(|id| a.id.owns(id))))
@@ -133,7 +134,7 @@ impl Dock {
         let page = if kind == PanelKind::Menu {
             self.name_front(); // its windows may have changed
             let rows = menus::rows(part, &self.named, self.status.battery);
-            pages::menu(Kit::new(&self.gfx, self.metrics.unit, self.dark, &mut self.texts), &rows)
+            pages::menu(Kit::new(&self.gfx, self.metrics.unit, self.look(), &mut self.texts), &rows)
         } else {
             self.live_page(kind)
         };
@@ -349,7 +350,7 @@ impl Dock {
                 _ => Row::Item("Keep in Dock".into(), Action::Keep(entry)),
             },
         ];
-        let page = pages::menu(Kit::new(&self.gfx, self.metrics.unit, self.dark, &mut self.texts), &rows);
+        let page = pages::menu(Kit::new(&self.gfx, self.metrics.unit, self.look(), &mut self.texts), &rows);
         let mut at = windows::Win32::Foundation::POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut at);
@@ -386,13 +387,14 @@ impl Dock {
         if self.launch.set_apps(all) {
             self.load_app_icons();
             self.refresh_panel();
+            self.app.touch();
         }
     }
 
     pub(super) fn load_app_icons(&self) {
         let Some(post) = self.post.clone() else { return };
         let (missing, list) = (self.launch.missing(), self.launch.list);
-        let (side, tiles) = (self.launch.icon_side(), self.settings.tiles);
+        let (side, tiles) = (self.launch.icon_side(), self.settings.is(Switch::Tiles));
         beside(move || {
             unsafe {
                 // It is only for later, so everything else goes first.
@@ -452,10 +454,9 @@ impl Dock {
                     app.windows.iter().for_each(|w| apps::minimize(*w));
                 }
             }
-            Action::Settings => self.open_settings(),
             Action::Sleep => system::sleep(self.handles.hub),
             Action::Ask(what) => {
-                let page = pages::ask(Kit::new(&self.gfx, self.metrics.unit, self.dark, &mut self.texts), what);
+                let page = pages::ask(Kit::new(&self.gfx, self.metrics.unit, self.look(), &mut self.texts), what);
                 self.open_panel(PanelKind::Ask, 0, self.room_in_the_middle(0.3), page);
             }
             Action::Do(what) => system::power(what),
@@ -471,13 +472,5 @@ impl Dock {
             Action::EmptyTrash => beside(system::empty_trash),
             _ => {}
         }
-    }
-
-    /// The dock's own settings, below the logo.
-    fn open_settings(&mut self) {
-        let rows = self.menu_rows(0);
-        let page = pages::menu(Kit::new(&self.gfx, self.metrics.unit, self.dark, &mut self.texts), &rows);
-        self.bar.open = Some(Part::Logo);
-        self.open_panel(PanelKind::Menu, 0, self.room_below(Part::Logo), page);
     }
 }
