@@ -1051,7 +1051,12 @@ impl Dock {
                 self.timer(TIMER_WALLPAPER, WALLPAPER_PAUSE);
             }
             Event::Backdrop(id, loaded) if id == self.asked => match loaded {
-                Loaded::New(strips) => self.set_backdrop(strips),
+                Loaded::New(strips) => {
+                    self.set_backdrop(strips);
+                    // The driver keeps room for more pictures. With a slide show
+                    // that adds up.
+                    self.timer(TIMER_TRIM, 4000);
+                }
                 Loaded::Same => {}
                 Loaded::NotReady => {
                     self.tries += 1;

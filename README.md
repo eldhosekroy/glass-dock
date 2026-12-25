@@ -56,7 +56,7 @@ Measured with an optimised build on a 14-thread laptop at 1920 x 1200, 60 Hz, pl
 | Processor, nothing happening | 0.0% of the PC, over 10 seconds on the desktop and 6 hidden under an app |
 | Processor, cursor moving over the dock without a pause | 0.5% of the PC |
 | Processor, opening and closing panels or the Launchpad without a pause | 0.4 to 1.1% of the PC |
-| Memory in Task Manager | up to 15 MB at rest; up to 58 MB for a while after starting or using panels and the Launchpad (112 to 127 MB reserved) |
+| Memory in Task Manager | 1 to 17 MB at rest; up to 58 MB after starting or using panels and the Launchpad (112 to 130 MB reserved) |
 | Smoothness | 60 frames a second: 881 frames of the dock and the Launchpad with none late. The first panel after a start can drop one. |
 | From click to panel | it starts to appear after about 35 milliseconds |
 | Time to appear | 0.3 seconds, or 2 to 6 seconds the first time a new copy runs |
