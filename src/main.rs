@@ -1,10 +1,10 @@
 //! A liquid glass dock in place of the Windows taskbar.
 //!
-//! Four windows: a hidden one that listens for Windows' messages, one that shows
+//! Six windows: a hidden one that listens for Windows' messages, one that shows
 //! the dock and lets every click through, an invisible one that takes clicks
-//! exactly where the dock is, and one for menus and previews. All of them only
-//! note down what happened; the loop at the end passes it on to the dock and
-//! draws. When nothing moves, it sleeps.
+//! exactly where the dock is, one for menus and previews, the menu bar, and the
+//! Launchpad. All of them only note down what happened; the loop at the end
+//! passes it on to the dock and draws. When nothing moves, it sleeps.
 
 #![windows_subsystem = "windows"]
 
@@ -37,8 +37,8 @@ thread_local! {
     static SHELL: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
     /// How the window in front lay on the screen last time.
     static POSTURE: Cell<(isize, (bool, bool, bool))> = const { Cell::new((0, (false, false, false))) };
-    /// The cursor is on the dock, on the panel.
-    static INSIDE: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+    /// The cursor is on the dock, on the panel, on the menu bar, on the Launchpad.
+    static INSIDE: Cell<[bool; 4]> = const { Cell::new([false; 4]) };
 }
 
 fn push(event: Event) {
@@ -195,6 +195,8 @@ unsafe fn create_windows() -> Result<Handles> {
     class(w!("GlassDockShow"), Some(plain_proc));
     class(w!("GlassDockTouch"), Some(touch_proc));
     class(w!("GlassDockPanel"), Some(panel_proc));
+    class(w!("GlassDockBar"), Some(bar_proc));
+    class(w!("GlassDockLaunch"), Some(launch_proc));
     let create = |name: PCWSTR, title: PCWSTR, style: WINDOW_EX_STYLE| {
         CreateWindowExW(style, name, title, WS_POPUP, 0, 0, 1, 1, None, None, instance, None)
     };
@@ -205,6 +207,8 @@ unsafe fn create_windows() -> Result<Handles> {
         show: create(w!("GlassDockShow"), w!("Glass Dock"), quiet | WS_EX_LAYERED | WS_EX_TRANSPARENT)?,
         touch: create(w!("GlassDockTouch"), w!("Glass Dock"), quiet)?,
         panel: create(w!("GlassDockPanel"), w!("Glass Dock"), quiet)?,
+        bar: create(w!("GlassDockBar"), w!("Glass Dock"), quiet)?,
+        launch: create(w!("GlassDockLaunch"), w!("Glass Dock"), quiet)?,
     };
     Ok(handles)
 }
@@ -296,6 +300,8 @@ unsafe extern "system" fn hub_proc(window: HWND, message: u32, w: WPARAM, l: LPA
         // Signing out or shutting down: there may be no time for anything else.
         WM_ENDSESSION if w.0 != 0 => taskbar::restore(),
         Dock::WM_SPACE if w.0 == FULL_SCREEN => push(Event::Cover),
+        Dock::WM_TRASH => push(Event::TrashChanged),
+        WM_HOTKEY => push(Event::WinKey),
         m if m == shell && shell != 0 => match w.0 as u32 {
             HSHELL_WINDOWACTIVATED | 0x8004 => push(Event::Front(l.0)),
             0x8006 => push(Event::Attention(l.0)),
@@ -317,7 +323,8 @@ unsafe extern "system" fn touch_proc(window: HWND, message: u32, w: WPARAM, l: L
 
 unsafe extern "system" fn panel_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
-        WM_KEYDOWN => push(Event::Key(w.0 as u16)),
+        WM_KEYDOWN => push(Event::Key(From::Panel, w.0 as u16)),
+        WM_CHAR => write(From::Panel, w),
         WM_ACTIVATE if w.0 as u32 & 0xffff == WA_INACTIVE => push(Event::PanelInactive),
         _ => {
             return match mouse(From::Panel, window, message, w, l) {
@@ -329,8 +336,39 @@ unsafe extern "system" fn panel_proc(window: HWND, message: u32, w: WPARAM, l: L
     LRESULT(0)
 }
 
+unsafe extern "system" fn bar_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match mouse(From::Bar, window, message, w, l) {
+        Some(result) => result,
+        None => DefWindowProcW(window, message, w, l),
+    }
+}
+
+unsafe extern "system" fn launch_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match message {
+        WM_KEYDOWN => push(Event::Key(From::Launch, w.0 as u16)),
+        WM_CHAR => write(From::Launch, w),
+        // Sideways on a touchpad.
+        WM_MOUSEHWHEEL => push(Event::Wheel(From::Launch, -((w.0 >> 16) as i16 as f32) / WHEEL_DELTA as f32)),
+        WM_ACTIVATE if w.0 as u32 & 0xffff == WA_INACTIVE => push(Event::LaunchInactive(l.0)),
+        _ => {
+            return match mouse(From::Launch, window, message, w, l) {
+                Some(result) => result,
+                None => DefWindowProcW(window, message, w, l),
+            }
+        }
+    }
+    LRESULT(0)
+}
+
+/// Passes on a letter. Rare ones come in two parts and are left out.
+fn write(from: From, w: WPARAM) {
+    if let Some(letter) = char::from_u32(w.0 as u32) {
+        push(Event::Char(from, letter));
+    }
+}
+
 unsafe fn mouse(from: From, window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
-    let which = (from == From::Panel) as usize;
+    let which = from as usize;
     let inside = |now: bool| {
         let mut all = INSIDE.get();
         let was = std::mem::replace(&mut all[which], now);

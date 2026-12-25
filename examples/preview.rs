@@ -2,18 +2,20 @@
 //!
 //!     cargo run --release --example preview -- out.png scene[,scene...] [wallpaper.jpg]
 //!
-//! Scenes: rest, wave, menu, settings, control, wifi, notes. "control&notes" shows
-//! two panels at once, and with a "+" at the end a scene is drawn in light mode.
-//! Everything on the panels is made up.
+//! Scenes: rest, wave, menu, settings, control, wifi, sound, notes, search, ask,
+//! launch, find, and logo, app, file, edit, view, window for the menu bar.
+//! "file&notes" shows two panels at once, and with a "+" at the end a scene is
+//! drawn in light mode. Everything on the panels is made up.
 
-use glass_dock::apps::{AppId, Window};
+use glass_dock::apps::{self, AppId, Window};
+use glass_dock::bar::Part;
 use glass_dock::dock::{Dock, Handles, Metrics};
 use glass_dock::gfx::Picture;
 use glass_dock::icons::{self, Icon};
 use glass_dock::notes::Note;
 use glass_dock::panel::PanelKind;
 use glass_dock::settings::Settings;
-use glass_dock::system::{Media, Network, Networks, Radios};
+use glass_dock::system::{Media, Network, Networks, Power, Radios};
 use glass_dock::ui::Action;
 use glass_dock::wallpaper::{self, Area, Loaded, Wanted};
 use windows::core::Result;
@@ -54,21 +56,21 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
     let (scene, light) = (scene.trim_end_matches('+'), scene.ends_with('+'));
     let settings = Settings { hide: 1, tiles: true, ..Settings::load() };
     let none = HWND::default;
-    let mut dock = Dock::new(Handles { hub: none(), show: none(), touch: none(), panel: none() }, None, settings.clone())?;
+    let mut dock = Dock::new(Handles { hub: none(), show: none(), touch: none(), panel: none(), bar: none(), launch: none() }, None, settings.clone())?;
     let metrics = Metrics::new(1.25, MONITOR, 1200, &settings);
     dock.dark = !light;
     dock.fit(metrics);
     dock.pretend();
     let load = |want: &Wanted| match wall {
         Some(path) => wallpaper::from_file(path, want),
-        None => match wallpaper::load(want, 0, false) {
-            Loaded::New(strip) => Ok(strip),
+        None => match wallpaper::load(&[*want], 0, false) {
+            Loaded::New(mut strips) => Ok(strips.remove(0)),
             _ => Err(windows::core::Error::empty()),
         },
     };
-    let want = dock.wanted();
-    dock.set_backdrop(load(&want)?);
-    let screen = load(&Wanted { strip: MONITOR, blur: 13.0 * 1.25, ..want })?;
+    let wants = dock.wanted();
+    dock.set_backdrop(wants.iter().map(&load).collect::<Result<_>>()?);
+    let screen = load(&Wanted { strip: MONITOR, blur: 13.0 * 1.25, ..wants[0] })?;
     let mut image = screen.clean.clone();
 
     // Some apps that are open but not pinned.
@@ -106,22 +108,69 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
         id: i as u32, app: app.into(), title: title.into(), body: body.into(), age, ..Default::default()
     }).collect());
 
+    // The Launchpad and the search show the real apps, without looking them up in
+    // the user's own folders.
+    if ["launch", "find", "search"].iter().any(|s| scene.contains(s)) {
+        let (launch, gfx, _) = dock.launchpad();
+        launch.set_apps(apps::installed());
+        for (i, places) in launch.missing().into_iter().take(80) {
+            if let Some(icon) = places.iter().find_map(|p| icons::load(p).ok()) {
+                launch.set_icon(gfx, 1, i, &icons::shrink(icons::tile(&icon), 96));
+            }
+        }
+    }
+
     let mut panels = Vec::new();
+    let mut open = false;
     for part in scene.split('&') {
-        let (kind, owner, hot) = match part {
+        let title = |i| (PanelKind::Menu, 0, Some(Part::Menu(i)), None);
+        let (kind, owner, from, hot) = match part {
             "wave" => {
                 dock.point(dock.middle_of(numbers[2]));
                 run(&mut dock, 0.6);
                 continue;
             }
-            "menu" => (PanelKind::Menu, numbers[0], Some(Action::Open(numbers[0]))),
-            "settings" => (PanelKind::Menu, 0, Some(Action::Genie)),
-            "control" => (PanelKind::Control, 0, None),
-            "wifi" => (PanelKind::Wifi, 0, Some(Action::Join(1))),
-            "notes" => (PanelKind::Column, 0, Some(Action::OpenNote(1))),
+            "launch" | "find" => {
+                open = true;
+                dock.launchpad().0.pretend(if part == "find" { "no" } else { "" });
+                continue;
+            }
+            "search" => {
+                dock.pretend_query("ca");
+                (PanelKind::Search, 0, None, None)
+            }
+            "ask" => (PanelKind::Ask, 0, None, Some(Action::Do(Power::Restart))),
+            "menu" => (PanelKind::Menu, numbers[0], None, Some(Action::Open(numbers[0]))),
+            "settings" => (PanelKind::Menu, 0, Some(Part::Logo), Some(Action::Genie)),
+            "control" => (PanelKind::Control, 0, Some(Part::Control), None),
+            "wifi" => {
+                dock.controls.alone = true;
+                (PanelKind::Wifi, 0, Some(Part::Wifi), Some(Action::Join(1)))
+            }
+            "sound" => (PanelKind::Sound, 0, Some(Part::Sound), None),
+            "battery" => (PanelKind::Menu, 0, Some(Part::Battery), None),
+            "notes" => (PanelKind::Column, 0, Some(Part::Clock), Some(Action::OpenNote(1))),
+            "logo" => (PanelKind::Menu, 0, Some(Part::Logo), Some(Action::Ask(Power::Restart))),
+            "app" => (PanelKind::Menu, 0, Some(Part::App), None),
+            "file" => title(0),
+            "edit" => title(1),
+            "view" => title(2),
+            "window" => title(3),
             _ => continue,
         };
-        panels.push(dock.pretend_panel(kind, owner, screen.clone(), hot)?);
+        panels.push(dock.pretend_panel(kind, owner, from, screen.clone(), hot)?);
+        run(&mut dock, 0.0);
+        (0..60).for_each(|_| dock.bar().step(1.0 / 60.0));
+    }
+    let on = dock.bar().area();
+    let (target, read) = dock.gfx().hidden(on.w as u32, on.h as u32)?;
+    dock.draw_bar(&target);
+    lay(&mut image, &read(dock.gfx())?, on.w, (on.x, on.y));
+    if open {
+        let (target, read) = dock.gfx().hidden(MONITOR.w as u32, MONITOR.h as u32)?;
+        let (launch, gfx, texts) = dock.launchpad();
+        launch.draw(gfx, &mut gfx.frame(&target, 1.25), texts);
+        lay(&mut image, &read(gfx)?, MONITOR.w, (0, 0));
     }
     let on = metrics.surface();
     let (target, read) = dock.gfx().hidden(on.w as u32, on.h as u32)?;

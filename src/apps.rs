@@ -29,11 +29,13 @@ impl AppId {
     /// Whether a window with the identity `other` belongs to this app.
     pub fn owns(&self, other: &AppId) -> bool {
         let same_exe = !self.exe.is_empty() && self.exe.eq_ignore_ascii_case(&other.exe);
-        if self.model.is_empty() || other.model.is_empty() {
-            return same_exe;
-        }
-        if self.model.eq_ignore_ascii_case(&other.model) {
+        if !self.model.is_empty() && self.model.eq_ignore_ascii_case(&other.model) {
             return true;
+        }
+        // For programs that give themselves no name, the Start menu uses the path.
+        let unnamed = |s: &str| s.is_empty() || s.contains('\\');
+        if unnamed(&self.model) || unnamed(&other.model) {
+            return same_exe;
         }
         // "Chrome.UserData.Profile1" is still Chrome, but a web app installed
         // with Chrome ("Chrome._crx_…") is an app of its own.
@@ -130,6 +132,30 @@ unsafe fn belongs_on_taskbar(window: HWND) -> bool {
     let mut cloaked = 0u32;
     let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
     cloaked == 0
+}
+
+/// Which app a window belongs to, also one that is not on the taskbar.
+pub fn id_of(handle: isize) -> Option<AppId> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd(handle), Some(&mut pid)) };
+    identify(hwnd(handle), pid)
+}
+
+/// The main window that a dialog belongs to, or the window itself.
+pub fn main_window(handle: isize) -> isize {
+    let main = unsafe { GetAncestor(hwnd(handle), GA_ROOTOWNER) }.0 as isize;
+    if main == 0 { handle } else { main }
+}
+
+pub fn class_of(handle: isize) -> String {
+    let mut name = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd(handle), &mut name) }.max(0) as usize;
+    String::from_utf16_lossy(&name[..n])
+}
+
+/// Whether this is the desktop, or nothing at all.
+pub fn is_desktop(handle: isize) -> bool {
+    handle == 0 || matches!(class_of(handle).as_str(), "Progman" | "WorkerW")
 }
 
 fn identify(window: HWND, pid: u32) -> Option<AppId> {
@@ -239,6 +265,17 @@ pub fn minimize(handle: isize) {
     }
 }
 
+pub fn is_maximized(handle: isize) -> bool {
+    unsafe { IsZoomed(hwnd(handle)).as_bool() }
+}
+
+/// Fills the screen with a window, or gives it its size from before.
+pub fn zoom(handle: isize) {
+    unsafe {
+        let _ = ShowWindowAsync(hwnd(handle), if is_maximized(handle) { SW_RESTORE } else { SW_MAXIMIZE });
+    }
+}
+
 /// Asks a window to close, like its X button.
 pub fn close(handle: isize) {
     unsafe {
@@ -313,6 +350,47 @@ pub fn taskbar_pins() -> Vec<Pin> {
         pins = links.iter().filter_map(|p| pin_from_file(&p.to_string_lossy())).collect();
     }
     pins
+}
+
+/// All apps of the Start menu by name, the ones for looking after Windows last.
+pub fn installed() -> Vec<Pin> {
+    let mut all: Vec<(bool, String, Pin)> = Vec::new();
+    let mut read = || -> Result<()> {
+        unsafe {
+            let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+            let list: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+            loop {
+                let mut found = [None];
+                let mut count = 0;
+                let _ = list.Next(&mut found, Some(&mut count));
+                let Some(item) = found[0].take().filter(|_| count == 1) else { return Ok(()) };
+                let Ok(item) = item.cast::<IShellItem2>() else { continue };
+                let target = item.GetString(&PKEY_Link_TargetParsingPath).map(take_string).unwrap_or_default();
+                let Ok(pin) = read_pin(&item) else { continue };
+                if !pin.id.model.is_empty() && is_app(&pin.name, &target) {
+                    all.push((is_tool(&target), pin.name.to_lowercase(), pin));
+                }
+            }
+        }
+    };
+    let _ = read();
+    all.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    all.dedup_by(|a, b| a.2.id == b.2.id);
+    all.into_iter().map(|(_, _, pin)| pin).collect()
+}
+
+/// The Start menu also holds uninstallers, help files and links to web pages.
+fn is_app(name: &str, target: &str) -> bool {
+    const NOT_APPS: [&str; 9] = ["uninstall", "readme", "read me", "release notes", "documentation", "website", "web site", "license", "licence"];
+    const NOT_PROGRAMS: [&str; 9] = [".html", ".htm", ".chm", ".pdf", ".txt", ".url", ".rtf", ".md", ".hlp"];
+    let (name, target) = (name.to_lowercase(), target.to_lowercase());
+    let web = target.starts_with("http:") || target.starts_with("https:");
+    !web && !NOT_APPS.iter().any(|n| name.contains(n)) && !NOT_PROGRAMS.iter().any(|e| target.ends_with(e))
+}
+
+fn is_tool(target: &str) -> bool {
+    let target = target.to_lowercase();
+    target.ends_with(".msc") || target.contains(r"\windows\system32\") || target.contains(r"\windows\syswow64\")
 }
 
 fn pinned_folder() -> PathBuf {
@@ -403,6 +481,23 @@ mod tests {
         assert!(!chrome.owns(&id("Other", r"C:\chrome.exe")));
         assert!(!id("", "").owns(&id("", "")));
         assert!(id("A!App", "").owns(&id("a!app", r"C:\a.exe")));
+    }
+
+    #[test]
+    fn a_path_is_not_a_name() {
+        let start_menu = id(r"{6D809377-6AF0-444B-8957-A3773F02200E}\Tool\tool.exe", r"C:\Program Files\Tool\tool.exe");
+        assert!(start_menu.owns(&id("Maker.Tool", r"c:\program files\tool\Tool.exe")));
+        assert!(!start_menu.owns(&id("Maker.Tool", r"C:\other.exe")));
+    }
+
+    #[test]
+    fn helpers_are_not_apps() {
+        assert!(is_app("Notepad++", r"C:\Program Files\Notepad++\notepad++.exe"));
+        assert!(is_app("Get Help", ""));
+        assert!(!is_app("Uninstall Tool", r"C:\tool\unins000.exe"));
+        assert!(!is_app("Tool Manual", r"C:\tool\manual.pdf"));
+        assert!(!is_app("Tool Online", "https://example.com/tool"));
+        assert!(is_tool(r"C:\WINDOWS\system32\services.msc") && !is_tool(r"C:\Program Files\Tool\tool.exe"));
     }
 
     #[test]

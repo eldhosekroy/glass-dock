@@ -1,6 +1,7 @@
 //! What can happen, and running slow things beside the dock so that it never
 //! waits for them.
 
+use crate::apps::Pin;
 use crate::icons::Icon;
 use crate::notes::Note;
 use crate::status::{Net, Volume};
@@ -19,6 +20,8 @@ pub const WM_WAKE: u32 = WM_APP + 1;
 pub enum From {
     Dock,
     Panel,
+    Bar,
+    Launch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,9 +39,15 @@ pub enum Event {
     Up(From, Button),
     /// Turns of the wheel, away from the user is positive.
     Wheel(From, f32),
-    Key(u16),
+    Key(From, u16),
+    /// Something was typed.
+    Char(From, char),
     /// The menu lost the keyboard: the user clicked somewhere else.
     PanelInactive,
+    /// The Launchpad lost the keyboard to this window.
+    LaunchInactive(isize),
+    /// The Windows key was pressed.
+    WinKey,
     Timer(usize),
     /// Windows were opened, closed or changed.
     Windows,
@@ -73,6 +82,15 @@ pub enum Event {
     Net(Net),
     Volume(Option<Volume>),
     SoundDevice,
+    /// All apps there are.
+    Apps(Vec<Pin>),
+    /// An icon for the Launchpad: which list of apps, and which app in it.
+    AppIcon(u32, usize, Icon),
+    AppsDone,
+    /// Something in the Trash changed.
+    TrashChanged,
+    /// Whether something is in it.
+    Trash(bool),
     /// The icon and name for the item with this number.
     Icon(u32, Option<Icon>, Option<String>),
     Quit,

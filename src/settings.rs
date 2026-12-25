@@ -21,6 +21,10 @@ pub struct Settings {
     pub replace: bool,
     /// Pour windows into the dock when they are minimised from it.
     pub genie: bool,
+    /// The Windows key opens the Launchpad instead of the Start menu.
+    pub win_key: bool,
+    /// Shows the Trash at the end of the dock.
+    pub trash: bool,
     pub pins: Vec<Pin>,
 }
 
@@ -37,6 +41,8 @@ impl Settings {
             tiles: on("Tiles", true),
             replace: on("ReplaceTaskbar", !crate::TRIAL),
             genie: on("Genie", true),
+            win_key: on("WindowsKey", !crate::TRIAL),
+            trash: on("Trash", false),
             pins: read_text(KEY, "Pins").map_or_else(apps::taskbar_pins, |t| apps::read_pins(&t)),
         }
     }
@@ -48,6 +54,8 @@ impl Settings {
         write_number(KEY, "Tiles", self.tiles as u32);
         write_number(KEY, "ReplaceTaskbar", self.replace as u32);
         write_number(KEY, "Genie", self.genie as u32);
+        write_number(KEY, "WindowsKey", self.win_key as u32);
+        write_number(KEY, "Trash", self.trash as u32);
         write_text(KEY, "Pins", &apps::save_pins(&self.pins));
     }
 }

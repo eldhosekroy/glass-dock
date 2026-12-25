@@ -8,10 +8,12 @@
 
 use crate::registry;
 use crate::wallpaper::Area;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -116,8 +118,48 @@ pub fn restore() {
     registry::delete(KEY, UNDO);
 }
 
+/// When the dock itself last pressed the Windows key.
+static PRESSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the Windows key was just pressed by `press` and not by the user.
+pub fn pressed_by_us() -> bool {
+    unsafe { GetTickCount64() }.saturating_sub(PRESSED.load(Relaxed)) < 400
+}
+
+/// A key without a meaning. Windows does not open the Start menu if it was
+/// pressed together with the Windows key.
+pub const SILENT: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+
+/// Whether the Windows key is held down, and whether another key is, or was
+/// since the last call.
+pub fn windows_key() -> (bool, bool, bool) {
+    let key = |k: u16| unsafe { GetAsyncKeyState(k as i32) } as u16;
+    let (mut down, mut was) = (false, false);
+    for k in (8..=0xFE).filter(|k| ![VK_LWIN.0, VK_RWIN.0, SILENT.0].contains(k)) {
+        let state = key(k);
+        down |= state & 0x8000 != 0;
+        was |= state & 1 != 0;
+    }
+    ((key(VK_LWIN.0) | key(VK_RWIN.0)) & 0x8000 != 0, down, was)
+}
+
+/// Takes over a tap on the Windows key, or gives it back.
+pub fn take_windows_key(window: HWND, on: bool) {
+    for (id, key) in [(1, VK_LWIN), (2, VK_RWIN)] {
+        unsafe {
+            let _ = UnregisterHotKey(window, id);
+            if on {
+                let _ = RegisterHotKey(window, id, MOD_WIN | MOD_NOREPEAT, key.0 as u32);
+            }
+        }
+    }
+}
+
 /// Presses keys together and lets go of them.
 pub fn press(keys: &[VIRTUAL_KEY]) {
+    if keys.contains(&VK_LWIN) {
+        PRESSED.store(unsafe { GetTickCount64() }, Relaxed);
+    }
     let key = |k: &VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -126,6 +168,19 @@ pub fn press(keys: &[VIRTUAL_KEY]) {
     };
     let all: Vec<INPUT> = keys.iter().map(|k| key(k, false)).chain(keys.iter().rev().map(|k| key(k, true))).collect();
     unsafe { SendInput(&all, size_of::<INPUT>() as i32) };
+}
+
+/// Gives one of our windows the keyboard. Windows only allows that to the program
+/// that made the last input, and letting go of the Windows key goes to the app in
+/// front. So if it refuses, an empty mouse event (it moves nothing) comes from us.
+pub fn to_front(window: HWND) {
+    unsafe {
+        let _ = SetForegroundWindow(window);
+        if GetForegroundWindow() != window {
+            SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(window);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +201,19 @@ pub fn reserve(window: HWND, monitor: Area, height: i32, message: u32) -> i32 {
         SHAppBarMessage(ABM_SETPOS, &mut data);
     }
     data.rc.bottom
+}
+
+/// The same at the top of the screen, for the menu bar.
+pub fn reserve_top(window: HWND, monitor: Area, height: i32) {
+    let mut data = bar(window);
+    data.uEdge = ABE_TOP;
+    data.rc = RECT { left: monitor.x, top: monitor.y, right: monitor.x + monitor.w, bottom: monitor.y + height };
+    unsafe {
+        SHAppBarMessage(ABM_NEW, &mut data);
+        SHAppBarMessage(ABM_QUERYPOS, &mut data);
+        data.rc.bottom = data.rc.top + height;
+        SHAppBarMessage(ABM_SETPOS, &mut data);
+    }
 }
 
 /// Lower edge of the space for windows on the main screen.
@@ -180,7 +248,7 @@ fn class_name(window: HWND) -> String {
 /// Finds out what covers the dock's place. `dock` is that place on the screen;
 /// the windows in `ours` do not count.
 pub fn cover(monitor: Area, dock: Area, ours: &[isize]) -> Cover {
-    if full_screen_app(monitor) {
+    if full_screen_app(monitor, ours) {
         return Cover::Screen;
     }
     struct Search<'a> {
@@ -230,10 +298,10 @@ unsafe fn covers(window: HWND, dock: Area) -> bool {
 const NOT_APPS: [&str; 6] = ["Progman", "WorkerW", "Shell_TrayWnd", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow", "ForegroundStaging"];
 
 /// Whether the window in front covers this whole monitor.
-fn full_screen_app(monitor: Area) -> bool {
+fn full_screen_app(monitor: Area, ours: &[isize]) -> bool {
     unsafe {
         let front = GetForegroundWindow();
-        if front.is_invalid() || !IsWindowVisible(front).as_bool() || NOT_APPS.contains(&class_name(front).as_str()) {
+        if front.is_invalid() || ours.contains(&(front.0 as isize)) || !IsWindowVisible(front).as_bool() || NOT_APPS.contains(&class_name(front).as_str()) {
             return false;
         }
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -259,13 +327,14 @@ pub fn posture(window: HWND, bottom: i32) -> (bool, bool, bool) {
     }
 }
 
-/// Whether the cursor can be seen and touches the lower edge of the screen
-/// between two places. Games hide it.
-pub fn cursor_at_edge(monitor: Area, l: i32, r: i32) -> bool {
+/// Where the cursor touches the upper (-1) or lower (1) edge of the screen, if
+/// it can be seen. Games hide it.
+pub fn cursor_at_edge(monitor: Area) -> Option<(i32, i32)> {
     let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
-    let known = unsafe { GetCursorInfo(&mut info) }.is_ok();
+    let known = unsafe { GetCursorInfo(&mut info) }.is_ok() && info.flags == CURSOR_SHOWING;
     let at = info.ptScreenPos;
-    known && info.flags == CURSOR_SHOWING && at.y >= monitor.y + monitor.h - 2 && at.x >= l && at.x < r
+    let edge = (at.y >= monitor.y + monitor.h - 2) as i32 - (at.y <= monitor.y + 1) as i32;
+    (known && edge != 0 && at.x >= monitor.x && at.x < monitor.x + monitor.w).then_some((edge, at.x))
 }
 
 // ---------------------------------------------------------------------------

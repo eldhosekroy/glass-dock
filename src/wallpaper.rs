@@ -42,6 +42,20 @@ pub struct Strip {
 }
 
 impl Strip {
+    /// Only the blurred copy, and even smaller. Enough for a background that is
+    /// blurred so much that nothing can be made out.
+    pub fn shrunk(self, by: usize) -> Strip {
+        let (w, h) = (self.soft_size.0 as usize, self.soft_size.1 as usize);
+        let (sw, sh) = ((w / by).max(1), (h / by).max(1));
+        let mut soft = Vec::with_capacity(sw * sh * 4);
+        for y in 0..sh {
+            for x in 0..sw {
+                soft.extend_from_slice(&self.soft[(y * h / sh * w + x * w / sw) * 4..][..4]);
+            }
+        }
+        Strip { clean: Vec::new(), soft, soft_size: (sw as u32, sh as u32), ..self }
+    }
+
     /// How bright it is between two places on the screen, 0..1.
     pub fn light_at(&self, l: f32, t: f32, r: f32, b: f32) -> f32 {
         let (w, h) = (self.soft_size.0 as usize, self.soft_size.1 as usize);
@@ -61,7 +75,8 @@ impl Strip {
 }
 
 pub enum Loaded {
-    New(Strip),
+    /// One for each part that was asked for.
+    New(Vec<Strip>),
     /// Still the wallpaper that is already used.
     Same,
     /// Windows is still writing the new picture; look again shortly.
@@ -104,13 +119,17 @@ pub struct Wanted {
     pub blur: f32,
 }
 
-/// Reads the wallpaper unless its signature is `known`. With `wait`, a picture
-/// that Windows has not finished is reported instead of guessed. The thread must
-/// have COM.
-pub fn load(want: &Wanted, known: u64, wait: bool) -> Loaded {
-    let current = Current::read(want.monitor);
+/// Reads parts of the wallpaper of one monitor, unless its signature is `known`.
+/// With `wait`, a picture that Windows has not finished is reported instead of
+/// guessed. The thread must have COM.
+pub fn load(wants: &[Wanted], known: u64, wait: bool) -> Loaded {
+    let Some(first) = wants.first() else { return Loaded::Same };
+    let current = Current::read(first.monitor);
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    (&current.path, current.fit, current.color, want.monitor, want.desktop, want.strip, want.blur.to_bits()).hash(&mut hash);
+    (&current.path, current.fit, current.color).hash(&mut hash);
+    for want in wants {
+        (want.monitor, want.desktop, want.strip, want.blur.to_bits()).hash(&mut hash);
+    }
     if current.is_copy {
         // Windows rewrites its copy several times per change, so its date says
         // little. The content does.
@@ -125,15 +144,16 @@ pub fn load(want: &Wanted, known: u64, wait: bool) -> Loaded {
     if signature == known {
         return Loaded::Same;
     }
-    let mut px = vec![0u8; (want.strip.w * want.strip.h * 4) as usize];
-    for p in px.chunks_exact_mut(4) {
-        p.copy_from_slice(&current.color);
+    let mut strips = Vec::new();
+    for want in wants {
+        let mut px = current.color.repeat((want.strip.w * want.strip.h) as usize);
+        let drawn = current.path.is_empty() || draw_picture(&mut px, want, &current.path, current.fit).is_ok();
+        if wait && !drawn {
+            return Loaded::NotReady;
+        }
+        strips.push(soften(px, want.strip, want.blur, signature));
     }
-    let drawn = current.path.is_empty() || draw_picture(&mut px, want, &current.path, current.fit).is_ok();
-    if wait && !drawn {
-        return Loaded::NotReady;
-    }
-    Loaded::New(soften(px, want.strip, want.blur, signature))
+    Loaded::New(strips)
 }
 
 /// Uses a given picture as if it were the wallpaper (for the preview).

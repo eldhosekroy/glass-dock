@@ -340,3 +340,70 @@ mod tests {
         assert!(all[0].connected && all[0].known);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Sleep, restart and shut down.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Power {
+    Restart,
+    ShutDown,
+    LogOut,
+}
+
+/// Does what the Start menu does. Apps with unsaved work can still ask.
+pub fn power(what: Power) {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let args: &[&str] = match what {
+        Power::Restart => &["/r", "/t", "0"],
+        Power::ShutDown => &["/s", "/hybrid", "/t", "0"],
+        Power::LogOut => &["/l"],
+    };
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let _ = std::process::Command::new(format!(r"{windows}\System32\shutdown.exe")).args(args).creation_flags(NO_WINDOW).spawn();
+}
+
+/// `window` is any window of the calling thread.
+pub fn sleep(window: HWND) {
+    use windows::Win32::System::Power::*;
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, SC_MONITORPOWER, WM_SYSCOMMAND};
+    let mut can = SYSTEM_POWER_CAPABILITIES::default();
+    unsafe {
+        if GetPwrCapabilities(&mut can).as_bool() && can.AoAc.as_bool() {
+            // Modern laptops sleep as soon as the screen is off.
+            DefWindowProcW(window, WM_SYSCOMMAND, WPARAM(SC_MONITORPOWER as usize), LPARAM(2));
+        } else {
+            let _ = SetSuspendState(false, false, false);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Trash, which Windows calls Recycle Bin.
+
+pub fn trash_full() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    let mut info = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.is_ok() && info.i64NumItems > 0
+}
+
+/// Windows asks before it deletes anything.
+pub fn empty_trash() {
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SHEmptyRecycleBinW(None, PCWSTR::null(), 0);
+    }
+}
+
+/// From now on `window` gets `message` when something is put into the Trash or
+/// taken out.
+pub fn watch_trash(window: HWND, message: u32) {
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let Ok(place) = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None) else { return };
+        let entry = SHChangeNotifyEntry { pidl: place, fRecursive: true.into() };
+        let events = SHCNE_CREATE.0 | SHCNE_DELETE.0 | SHCNE_MKDIR.0 | SHCNE_RMDIR.0 | SHCNE_UPDATEDIR.0 | SHCNE_UPDATEITEM.0 | SHCNE_RENAMEITEM.0;
+        SHChangeNotifyRegister(window, SHCNRF_ShellLevel | SHCNRF_InterruptLevel, events as i32, message, 1, &entry);
+        windows::Win32::System::Com::CoTaskMemFree(Some(place as _));
+    }
+}

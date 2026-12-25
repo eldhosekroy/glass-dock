@@ -1,9 +1,10 @@
-//! The window that shows a page above the dock. It opens and closes softly, and
-//! its glass bends a photograph of what lies behind it.
+//! The window that shows a page above the dock or below the menu bar. It opens
+//! and closes softly, and its glass bends a photograph of what lies behind it.
 
 use crate::apps;
 use crate::gfx::*;
 use crate::motion::{Spring, FLUID, SNAPPY};
+use crate::taskbar;
 use crate::ui::*;
 use crate::wallpaper::{Area, Strip};
 use windows::Win32::Foundation::*;
@@ -19,21 +20,37 @@ pub enum PanelKind {
     Wifi,
     /// Calendar and notifications, at the right edge of the screen.
     Column,
+    Sound,
+    Search,
+    /// "Are you sure?"
+    Ask,
 }
 
-/// Room on the screen. Panels stand on `bottom`, around `center`.
+impl PanelKind {
+    /// Shows things that change while it is open.
+    pub fn is_live(self) -> bool {
+        matches!(self, PanelKind::Control | PanelKind::Wifi | PanelKind::Column | PanelKind::Sound | PanelKind::Search)
+    }
+}
+
+/// Room on the screen. Panels stand on `bottom` or hang down from `top`.
 #[derive(Clone, Copy)]
 pub struct Room {
     pub left: f32,
     pub top: f32,
     pub right: f32,
     pub bottom: f32,
-    pub center: f32,
+    /// The panel is at this place with its left edge (`lean` 0), its middle (0.5)
+    /// or its right edge (1).
+    pub at: f32,
+    pub lean: f32,
+    /// It hangs down from `top`, and its window begins no higher than here.
+    pub hangs: Option<f32>,
 }
 
 /// Around the page, for shadows. In units.
 const MARGIN: f32 = 30.0;
-/// The Control Centre can grow up to this height while it is open.
+/// The Control Centre and the search can grow up to this height while open.
 const TALL: f32 = 520.0;
 
 pub struct Panel {
@@ -47,6 +64,9 @@ pub struct Panel {
     /// The window on the screen, and where the page lies in it.
     area: Area,
     origin: (f32, f32),
+    hangs: bool,
+    /// It takes the place of a menu beside it, so it is there at once.
+    pub instant: bool,
     photo: Option<(Strip, Backdrop)>,
     surface: Option<Surface>,
     open: Spring,
@@ -68,17 +88,18 @@ impl Panel {
         let (area, origin) = if kind == PanelKind::Column {
             let area = Area { x: (room.right - w - edge) as i32, y: room.top as i32, w: 0, h: (room.bottom - room.top) as i32 };
             // Up to the edge of the screen, where it comes from.
-            (Area { w: (room.right + 12.0 * unit) as i32 - area.x, ..area }, (edge, (12.0 * unit).round()))
+            (Area { w: (room.right + 12.0 * unit) as i32 - area.x, ..area }, (edge, (9.0 * unit).round()))
         } else {
-            let tall = if matches!(kind, PanelKind::Control | PanelKind::Wifi) { h.max(TALL * unit) } else { h }.min(room.bottom - room.top);
-            let x = (room.center - w / 2.0).min(room.right - w).max(room.left).round();
-            let area = Area {
-                x: (x - edge) as i32,
-                y: (room.bottom - tall - edge).round() as i32,
-                w: (w + 2.0 * edge).ceil() as i32,
-                h: (tall + 2.0 * edge).ceil() as i32,
+            let grows = matches!(kind, PanelKind::Control | PanelKind::Wifi | PanelKind::Search);
+            let tall = if grows { h.max(TALL * unit) } else { h }.min(room.bottom - room.top);
+            let x = (room.at - w * room.lean).min(room.right - w).max(room.left).round();
+            let (y, high) = match room.hangs {
+                Some(wall) => ((room.top - edge).max(wall).round(), room.top - (room.top - edge).max(wall) + tall + edge),
+                None => ((room.bottom - tall - edge).round(), tall + 2.0 * edge),
             };
-            (area, (edge, (area.h as f32 - edge - h).round()))
+            let area = Area { x: (x - edge) as i32, y: y as i32, w: (w + 2.0 * edge).ceil() as i32, h: high.ceil() as i32 };
+            let top = if room.hangs.is_some() { room.top - y } else { area.h as f32 - edge - h };
+            (area, (edge, top.round()))
         };
         let mut open = Spring::new(0.0, if kind == PanelKind::Column { FLUID } else { SNAPPY });
         open.to = 1.0;
@@ -91,6 +112,8 @@ impl Panel {
             theme: Theme::new(dark),
             area,
             origin,
+            hangs: room.hangs.is_some(),
+            instant: false,
             photo: None,
             surface: None,
             open,
@@ -121,6 +144,9 @@ impl Panel {
         strip.clean = Vec::new();
         self.photo = Some((strip, back));
         self.surface = gfx.surface(self.window, self.area.w as u32, self.area.h as u32).ok();
+        if self.instant {
+            self.open.jump(1.0);
+        }
         for thumb in &self.page.thumbs {
             if let Ok(link) = unsafe { DwmRegisterThumbnail(self.window, apps::hwnd(thumb.source)) } {
                 self.links.push((link, *thumb));
@@ -136,7 +162,7 @@ impl Panel {
     /// It has only just opened. Windows may still send it messages about the
     /// panel before it.
     pub fn is_new(&self) -> bool {
-        self.open.at < 0.05
+        self.fresh || self.open.at < 0.05
     }
 
     /// Starts to disappear.
@@ -155,13 +181,21 @@ impl Panel {
 
     /// Shows a changed page in the same place.
     pub fn set_page(&mut self, page: Page) {
-        if self.kind != PanelKind::Column {
+        if self.kind != PanelKind::Column && !self.hangs {
             self.origin.1 = (self.area.h as f32 - (MARGIN * self.unit).ceil() - page.size.1).round();
         }
         self.page = page;
         self.drawn = false;
         self.limit_scroll();
         self.point(self.cursor);
+        self.choose_first();
+    }
+
+    /// While searching, the best result is always chosen.
+    fn choose_first(&mut self) {
+        if self.kind == PanelKind::Search && self.hot.is_none() && !self.page.spots.is_empty() {
+            self.hot = Some(0);
+        }
     }
 
     pub fn set_theme(&mut self, dark: bool) {
@@ -267,9 +301,9 @@ impl Panel {
             let a = self.area;
             unsafe {
                 let _ = SetWindowPos(self.window, HWND_TOPMOST, a.x, a.y, a.w, a.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                if self.kind != PanelKind::Previews {
-                    let _ = SetForegroundWindow(self.window);
-                }
+            }
+            if self.kind != PanelKind::Previews {
+                taskbar::to_front(self.window);
             }
         }
         ok
@@ -280,6 +314,8 @@ impl Panel {
         let open = self.open.at;
         match self.kind {
             PanelKind::Column => (1.0, 1.0, (1.0 - open) * (self.area.w as f32)),
+            // Menus of the menu bar only fade, like on a Mac.
+            PanelKind::Menu if self.hangs => (open.clamp(0.0, 1.0), 1.0, 0.0),
             _ if self.open.moving() => (open.clamp(0.0, 1.0), 0.93 + 0.07 * open, 0.0),
             _ => (open, 1.0, 0.0),
         }
@@ -291,7 +327,7 @@ impl Panel {
         let (fade, zoom, slide) = self.state();
         f.fade = fade;
         f.zoom = zoom;
-        f.about = (self.page.size.0 / 2.0, self.page.size.1);
+        f.about = (self.page.size.0 / 2.0, if self.hangs { 0.0 } else { self.page.size.1 });
         f.slide = at.0 + self.origin.0 + slide.round();
         f.lift = at.1 + self.origin.1 - self.scroll.at.round();
         self.pieces(f, &self.page.pieces, strip, back, at);
@@ -362,6 +398,7 @@ impl Panel {
         });
         self.open.jump(1.0);
         self.hot = hot.and_then(|a| self.page.spots.iter().position(|s| s.action == a));
+        self.choose_first();
     }
 }
 

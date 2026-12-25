@@ -3,9 +3,10 @@
 //! cursor is on.
 
 use crate::gfx::*;
-use crate::system::{Kind, MediaKey};
+use crate::system::{Kind, MediaKey, Power};
 use std::collections::HashMap;
 use windows::core::Result;
+use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 
 /// What a click does.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,7 +27,27 @@ pub enum Action {
     Replace,
     Genie,
     Startup,
+    WinKey,
+    Trash,
+    Settings,
     Quit,
+    // The menu bar. The first one presses keys in the app in front.
+    Press(&'static [VIRTUAL_KEY]),
+    Minimize(isize),
+    Zoom(isize),
+    HideApp(u32),
+    HideOthers(u32),
+    Sleep,
+    /// Asks whether that is really wanted.
+    Ask(Power),
+    Do(Power),
+    Dismiss,
+    // The Launchpad and the search: an app by its number in the list.
+    Launch(usize),
+    Keep(usize),
+    FindFiles,
+    OpenTrash,
+    EmptyTrash,
     // Control Centre.
     Radio(Kind),
     Networks,
@@ -141,6 +162,27 @@ type Key = (String, u32, i32, bool, u32, u32);
 #[derive(Default)]
 pub struct Texts(HashMap<Key, Picture>);
 
+impl Texts {
+    /// `size` is in units of `u` pixels, `max` in pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn make(&mut self, gfx: &Gfx, u: f32, text: &str, size: f32, weight: i32, symbols: bool, max: f32, lines: u32) -> Result<Picture> {
+        let key = (text.to_string(), (size * 100.0) as u32, weight, symbols, max as u32, lines);
+        if let Some(p) = self.0.get(&key) {
+            return Ok(p.clone());
+        }
+        let picture = gfx.lines(text, Font { size: size * u, weight, symbols }, max, lines)?;
+        self.0.insert(key, picture.clone());
+        Ok(picture)
+    }
+
+    /// Forgets everything if it has become a lot.
+    pub fn limit(&mut self, most: usize) {
+        if self.0.len() > most {
+            self.0.clear();
+        }
+    }
+}
+
 /// Puts a page together.
 pub struct Kit<'a> {
     pub gfx: &'a Gfx,
@@ -153,20 +195,12 @@ pub struct Kit<'a> {
 
 impl<'a> Kit<'a> {
     pub fn new(gfx: &'a Gfx, u: f32, dark: bool, texts: &'a mut Texts) -> Kit<'a> {
-        if texts.0.len() > 400 {
-            texts.0.clear();
-        }
+        texts.limit(400);
         Kit { gfx, u, theme: Theme::new(dark), page: Page::default(), texts }
     }
 
     fn make(&mut self, text: &str, size: f32, weight: i32, symbols: bool, max: f32, lines: u32) -> Result<Picture> {
-        let key = (text.to_string(), (size * 100.0) as u32, weight, symbols, max as u32, lines);
-        if let Some(p) = self.texts.0.get(&key) {
-            return Ok(p.clone());
-        }
-        let picture = self.gfx.lines(text, Font { size: size * self.u, weight, symbols }, max, lines)?;
-        self.texts.0.insert(key, picture.clone());
-        Ok(picture)
+        self.texts.make(self.gfx, self.u, text, size, weight, symbols, max, lines)
     }
 
     /// `size` is in units, `max` in pixels.

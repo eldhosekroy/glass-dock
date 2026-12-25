@@ -1,9 +1,13 @@
 pub mod apps;
+pub mod art;
+pub mod bar;
 pub mod calendar;
 pub mod dock;
 pub mod genie;
 pub mod gfx;
 pub mod icons;
+pub mod launch;
+pub mod menus;
 pub mod motion;
 pub mod notes;
 pub mod pages;

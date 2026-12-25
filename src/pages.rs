@@ -1,21 +1,27 @@
-//! The pages that open above the dock: menus, window previews, the Control
-//! Centre with its list of networks, and the column with the calendar and the
-//! notifications.
+//! The pages that open at the dock and under the menu bar: menus, window
+//! previews, the Control Centre, the lists of networks and of search results, and
+//! the column with the calendar and the notifications.
 
 use crate::apps;
 use crate::calendar;
 use crate::gfx::*;
+use crate::menus;
 use crate::notes::Note;
 use crate::status::{self, Battery, Net, Volume};
-use crate::system::{Kind, Media, MediaKey, Networks, Radios};
+use crate::system::{Kind, Media, MediaKey, Networks, Power, Radios};
 use crate::ui::*;
 use windows::core::Result;
+use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 
 // ---------------------------------------------------------------------------
 // Menus.
 
 pub enum Row {
     Item(String, Action),
+    /// Presses these keys in the app in front, and shows them.
+    Keys(&'static str, &'static [VIRTUAL_KEY]),
+    /// Only information.
+    Note(String),
     Switch(String, bool, Action),
     /// A name, and what can be chosen. The chosen one is marked.
     Choice(String, Vec<(&'static str, Action)>, usize),
@@ -32,6 +38,12 @@ pub fn menu(mut k: Kit, rows: &[Row]) -> Result<Page> {
         let (name, parts, extra) = match row {
             Row::Line => (None, Vec::new(), 0.0),
             Row::Item(name, _) => (Some(k.text(name, 13.0, 400, 280.0 * u)?), Vec::new(), 0.0),
+            Row::Note(name) => (Some(k.text(name, 12.0, 500, 280.0 * u)?), Vec::new(), 0.0),
+            Row::Keys(name, keys) => {
+                let keys = k.text(&menus::key_names(keys), 12.0, 400, 120.0 * u)?;
+                let extra = keys.w + 30.0 * u;
+                (Some(k.text(name, 13.0, 400, 280.0 * u)?), vec![keys], extra)
+            }
             Row::Switch(name, ..) => (Some(k.text(name, 13.0, 400, 280.0 * u)?), Vec::new(), 58.0 * u),
             Row::Choice(name, all, _) => {
                 let name = k.text(name, 13.0, 400, 280.0 * u)?;
@@ -46,7 +58,7 @@ pub fn menu(mut k: Kit, rows: &[Row]) -> Result<Page> {
     let (inset, w) = (6.0 * u, widest + 36.0 * u);
     let height = |row: &Row| match row {
         Row::Line => 11.0 * u,
-        Row::Item(..) => 27.0 * u,
+        Row::Item(..) | Row::Keys(..) | Row::Note(_) => 25.0 * u,
         _ => 33.0 * u,
     };
     let h = rows.iter().map(height).sum::<f32>() + 2.0 * inset;
@@ -61,6 +73,15 @@ pub fn menu(mut k: Kit, rows: &[Row]) -> Result<Page> {
                 let spot = k.spot(area, 9.0, *action, Lit::Accent);
                 k.row_text(name, x, area.cy(), t.ink, spot);
             }
+            (Row::Keys(_, keys), Some(name)) => {
+                let spot = k.spot(area, 9.0, Action::Press(keys), Lit::Accent);
+                k.row_text(name, x, area.cy(), t.ink, spot);
+                if let Some(keys) = parts.into_iter().next() {
+                    let x = area.r - 11.0 * u - keys.w;
+                    k.row_text(keys, x, area.cy(), t.dim, spot);
+                }
+            }
+            (Row::Note(_), Some(name)) => k.left(name, x, area.cy(), t.dim),
             (Row::Switch(_, on, action), Some(name)) => {
                 k.spot(area, 9.0, *action, Lit::Glow);
                 k.left(name, x, area.cy(), t.ink);
@@ -141,6 +162,9 @@ pub struct Controls {
     pub battery: Option<Battery>,
     pub media: Option<Media>,
     pub cover: Option<Picture>,
+    /// The list of networks was opened from the menu bar, not from the Control
+    /// Centre, so there is no way back.
+    pub alone: bool,
 }
 
 const WIDTH: f32 = 318.0;
@@ -317,12 +341,16 @@ pub fn wifi(mut k: Kit, c: &Controls) -> Result<Page> {
     let h = head + body + foot;
     k.glass(Rect::new(0.0, 0.0, w, h), 24.0);
 
-    let back = Rect::new(9.0 * u, head / 2.0 - 14.0 * u, 28.0 * u, 28.0 * u);
-    k.spot(back, 14.0, Action::Back, Lit::Glow);
-    let arrow = k.symbol("\u{E76B}", 12.0)?;
-    k.middle(arrow, back.cx(), back.cy(), t.ink);
+    let mut x = 18.0 * u;
+    if !c.alone {
+        let back = Rect::new(9.0 * u, head / 2.0 - 14.0 * u, 28.0 * u, 28.0 * u);
+        k.spot(back, 14.0, Action::Back, Lit::Glow);
+        let arrow = k.symbol("\u{E76B}", 12.0)?;
+        k.middle(arrow, back.cx(), back.cy(), t.ink);
+        x = back.r + 6.0 * u;
+    }
     let title = k.text("Wi-Fi", 14.5, 600, w / 2.0)?;
-    k.left(title, back.r + 6.0 * u, head / 2.0, t.ink);
+    k.left(title, x, head / 2.0, t.ink);
     if c.radios.wifi.is_some() {
         k.spot(Rect::new(w - 54.0 * u, head / 2.0 - 13.0 * u, 42.0 * u, 26.0 * u), 13.0, Action::Radio(Kind::Wifi), Lit::No);
         k.switch(w - 16.0 * u, head / 2.0, on);
@@ -388,6 +416,104 @@ pub fn wifi(mut k: Kit, c: &Controls) -> Result<Page> {
     }
     Ok(k.finish(w, h))
 }
+
+/// The slider that opens from the menu bar.
+pub fn sound(mut k: Kit, volume: Option<Volume>) -> Result<Page> {
+    let (u, t) = (k.u, k.theme);
+    let (w, h) = (280.0 * u, 112.0 * u);
+    k.glass(Rect::new(0.0, 0.0, w, h), 20.0);
+    let title = k.text("Sound", 13.0, 600, w / 2.0)?;
+    k.left(title, 16.0 * u, 19.0 * u, t.ink);
+    let level = volume.map_or(0.0, |v| if v.muted { 0.0 } else { v.level });
+    let percent = k.text(&format!("{}%", (level * 100.0).round()), 11.5, 400, w / 2.0)?;
+    k.right(percent, w - 16.0 * u, 19.0 * u, t.dim);
+    k.slider(Rect::new(13.0 * u, 36.0 * u, w - 26.0 * u, 23.0 * u), level, volume_symbol(volume), Slider::Volume)?;
+    k.plain(Rect::new(16.0 * u, (71.0 * u).round(), w - 32.0 * u, 1.0), 0.0, t.line);
+    let area = Rect::new(6.0 * u, 78.0 * u, w - 12.0 * u, 27.0 * u);
+    let spot = k.spot(area, 10.0, Action::Uri("ms-settings:sound"), Lit::Accent);
+    let name = k.text("Sound Settings…", 13.0, 400, w)?;
+    k.row_text(name, area.l + 10.0 * u, area.cy(), t.ink, spot);
+    Ok(k.finish(w, h))
+}
+
+/// Asks before the PC restarts, shuts down or logs out.
+pub fn ask(mut k: Kit, what: Power) -> Result<Page> {
+    let (title, name) = match what {
+        Power::Restart => ("Restart this PC now?", "Restart"),
+        Power::ShutDown => ("Shut down this PC now?", "Shut Down"),
+        Power::LogOut => ("Log out now?", "Log Out"),
+    };
+    let (u, t) = (k.u, k.theme);
+    let (w, pad) = (290.0 * u, 18.0 * u);
+    let title = k.text(title, 15.0, 700, w)?;
+    let about = k.lines("Open apps are closed. Save your work first.", 12.5, 400, w - 2.0 * pad, 3)?;
+    let line = 30.0 * u;
+    let h = pad + title.h + 5.0 * u + about.h + 16.0 * u + line + pad;
+    k.glass(Rect::new(0.0, 0.0, w, h), 24.0);
+    let mut y = pad;
+    let (high, under) = (title.h, about.h);
+    k.left(title, pad, y + high / 2.0, t.ink);
+    y += high + 5.0 * u;
+    k.left(about, pad, y + under / 2.0, t.dim);
+    y += under + 16.0 * u;
+    let half = (w - 2.0 * pad - 10.0 * u) / 2.0;
+    for (i, (name, action, back, ink)) in [("Cancel", Action::Dismiss, t.cell, t.ink), (name, Action::Do(what), t.accent, WHITE)].into_iter().enumerate() {
+        let area = Rect::new(pad + i as f32 * (half + 10.0 * u), y, half, line);
+        k.plain(area, 15.0, back);
+        k.spot(area, 15.0, action, Lit::Glow);
+        let name = k.text(name, 13.0, 600, half)?;
+        k.middle(name, area.cx(), area.cy(), ink);
+    }
+    Ok(k.finish(w, h))
+}
+
+/// A field in the middle of the screen, and what was found below it.
+pub fn search(mut k: Kit, query: &str, found: &[(usize, String, Option<Picture>)]) -> Result<Page> {
+    let (u, t) = (k.u, k.theme);
+    let (w, head, line) = (SEARCH * u, 54.0 * u, 40.0 * u);
+    let rows = if query.trim().is_empty() { 0 } else { found.len() + 1 };
+    let h = head + if rows > 0 { rows as f32 * line + 15.0 * u } else { 0.0 };
+    k.glass(Rect::new(0.0, 0.0, w, h), 26.0);
+    let symbol = k.symbol("\u{E721}", 19.0)?;
+    k.middle(symbol, 28.0 * u, head / 2.0, t.dim);
+    let x = 50.0 * u;
+    let mut caret = x;
+    if query.is_empty() {
+        let text = k.text("Search apps and files", 21.0, 400, w - 70.0 * u)?;
+        k.left(text, x + 3.0 * u, head / 2.0, alpha(t.ink, 0.38));
+    } else {
+        // Spaces at the end count as well.
+        let text = k.text(&query.replace(' ', "\u{A0}"), 21.0, 400, w - 70.0 * u)?;
+        caret += text.w;
+        k.left(text, x, head / 2.0, t.ink);
+    }
+    k.plain(Rect::around(caret + 1.0 * u, head / 2.0, 1.6 * u, 24.0 * u), 1.0, t.accent);
+    if rows == 0 {
+        return Ok(k.finish(w, h));
+    }
+    k.plain(Rect::new(18.0 * u, head.round(), w - 36.0 * u, 1.0), 0.0, t.line);
+    let mut y = head + 7.0 * u;
+    for (i, name, icon) in found {
+        let area = Rect::new(8.0 * u, y, w - 16.0 * u, line);
+        let spot = k.spot(area, 13.0, Action::Launch(*i), Lit::Accent);
+        if let Some(icon) = icon {
+            k.image(Rect::new(area.l + 9.0 * u, area.cy() - 14.0 * u, 28.0 * u, 28.0 * u), icon.clone(), 0.0);
+        }
+        let name = k.text(name, 14.5, 500, area.w() - 60.0 * u)?;
+        k.row_text(name, area.l + 47.0 * u, area.cy(), t.ink, spot);
+        y = area.b;
+    }
+    let area = Rect::new(8.0 * u, y, w - 16.0 * u, line);
+    let spot = k.spot(area, 13.0, Action::FindFiles, Lit::Accent);
+    let symbol = k.symbol("\u{E8B7}", 17.0)?;
+    let at = area.l + 23.0 * u - symbol.w / 2.0;
+    k.row_text(symbol, at, area.cy(), t.dim, spot);
+    let name = k.text(&format!("Search files for “{}”", query.trim()), 14.5, 500, area.w() - 60.0 * u)?;
+    k.row_text(name, area.l + 47.0 * u, area.cy(), t.ink, spot);
+    Ok(k.finish(w, h))
+}
+
+const SEARCH: f32 = 560.0;
 
 // ---------------------------------------------------------------------------
 // The column at the right: calendar and notifications.

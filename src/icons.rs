@@ -31,8 +31,42 @@ pub fn load(path: &str) -> Result<Icon> {
         let pixels = read_bitmap(bitmap);
         let _ = DeleteObject(bitmap);
         let (w, h, px) = pixels.ok_or(E_FAIL)?;
-        Ok(fit(&px, w, h))
+        Ok(match inside_frame(&px, w, h) {
+            Some((side, small)) => fit(&small, side, side),
+            None => fit(&px, w, h),
+        })
     }
+}
+
+/// Old programs only have a small icon. Explorer puts it in the middle of a thin
+/// frame, where it looks lost. This returns only the middle.
+fn inside_frame(px: &[u8], w: usize, h: usize) -> Option<(usize, Vec<u8>)> {
+    const EDGE: usize = 8;
+    let (l, t, r, b) = bounds(px, w, h)?;
+    if w != h || w < 128 || (r - l).min(b - t) < w * 3 / 4 {
+        return None;
+    }
+    let seen = |x: usize, y: usize| px[(y * w + x) * 4 + 3] > 24;
+    let mut inner = (w, h, 0, 0);
+    for y in t + EDGE..b - EDGE {
+        for x in (l + EDGE..r - EDGE).filter(|x| seen(*x, y)) {
+            inner = (inner.0.min(x), inner.1.min(y), inner.2.max(x + 1), inner.3.max(y + 1));
+        }
+    }
+    let side = inner.2.checked_sub(inner.0)?.max(inner.3 - inner.1);
+    // The frame goes all around, and what it holds is small.
+    let framed = (l..r).filter(|x| seen(*x, t + 1)).count() > (r - l) * 3 / 4;
+    if side > w / 3 || !framed {
+        return None;
+    }
+    let mut small = Vec::with_capacity(side * side * 4);
+    for y in 0..side {
+        for x in 0..side {
+            let at = ((inner.1 + y).min(h - 1) * w + (inner.0 + x).min(w - 1)) * 4;
+            small.extend_from_slice(&px[at..at + 4]);
+        }
+    }
+    Some((side, small))
 }
 
 /// The icon a window shows in its title bar. Small, but better than none.
@@ -169,6 +203,23 @@ fn fit(px: &[u8], w: usize, h: usize) -> Icon {
     Icon { size: side as u32, px: out }
 }
 
+/// Half as large as often as that still leaves at least `side` pixels.
+pub fn shrink(mut icon: Icon, side: u32) -> Icon {
+    while icon.size / 2 >= side && icon.size % 2 == 0 {
+        let (from, to) = (icon.size as usize, icon.size as usize / 2);
+        let mut px = Vec::with_capacity(to * to * 4);
+        for i in 0..to * to {
+            let at = (i / to * 2 * from + i % to * 2) * 4;
+            for c in 0..4 {
+                let sum: u32 = [0, 4, from * 4, from * 4 + 4].iter().map(|d| icon.px[at + d + c] as u32).sum();
+                px.push(((sum + 2) / 4) as u8);
+            }
+        }
+        icon = Icon { size: to as u32, px };
+    }
+    icon
+}
+
 /// Puts an icon on a rounded tile, like on a Mac. An icon that already is such a
 /// tile only gets the same corners as the others.
 pub fn tile(icon: &Icon) -> Icon {
@@ -297,6 +348,30 @@ mod tests {
         let (blue, white) = (dot([200, 80, 20]), dot([255, 255, 255]));
         assert_eq!((at(&blue, 128, 128), at(&white, 128, 128)), ([200, 80, 20, 255], [255; 4]));
         assert!(at(&blue, 128, 10)[0] > 240 && at(&white, 128, 10)[0] < 100);
+    }
+
+    #[test]
+    fn a_small_icon_is_taken_out_of_its_frame() {
+        let picture = |frame: bool, half: i32| -> Vec<u8> {
+            (0..256 * 256i32).flat_map(|i| {
+                let (x, y) = (i % 256, i / 256);
+                let edge = [x, y, 255 - x, 255 - y].into_iter().min().unwrap() < 2;
+                let middle = (x - 128).abs() < half && (y - 128).abs() < half;
+                [7, 8, 9, if (edge && frame) || middle { 255 } else { 0 }]
+            }).collect()
+        };
+        assert_eq!(inside_frame(&picture(true, 16), 256, 256).map(|i| i.0), Some(31));
+        assert!(inside_frame(&picture(true, 100), 256, 256).is_none());
+        assert!(inside_frame(&picture(false, 16), 256, 256).is_none());
+        assert!(inside_frame(&picture(true, 0), 256, 256).is_none());
+    }
+
+    #[test]
+    fn small_copies_keep_their_colour() {
+        let icon = Icon { size: 256, px: [9, 90, 200, 255].repeat(256 * 256) };
+        let small = shrink(icon.clone(), 120);
+        assert_eq!((small.size, &small.px[..4]), (128, &[9u8, 90, 200, 255][..]));
+        assert_eq!(shrink(icon, 200).size, 256);
     }
 
     #[test]
