@@ -8,6 +8,12 @@ Makes Windows 11 look and work like a MacBook. A dock of liquid glass takes the 
 
 *Drawn with made-up data.*
 
+## Get it
+
+Download `GlassDock.exe` from the [latest release](https://github.com/eldhosekroy/glass-dock/releases/latest) and put it in a folder where it can stay. It needs 64-bit Windows 11; there is nothing to install.
+
+The file is not signed, so Windows may warn you when you open it for the first time. The release page shows its SHA-256 checksum, so you can check that your copy is the right one, or you can [build it yourself](#build-it).
+
 ## Use it
 
 Double-click `GlassDock.exe`. The Windows taskbar slides away, and the menu bar and the dock appear, with the apps you had pinned to the taskbar. The first time, the settings open as well.
