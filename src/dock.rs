@@ -150,6 +150,8 @@ impl Metrics {
 struct StatusArt {
     tray: Picture,
     net: Picture,
+    /// All bars of the Wi-Fi symbol, drawn faintly behind the ones that are lit.
+    bars: Option<Picture>,
     volume: Picture,
     battery: Option<Picture>,
     percent: Option<Picture>,
@@ -506,6 +508,7 @@ impl Dock {
         Ok(StatusArt {
             tray: symbol("\u{E70E}", 11.0)?,
             net: symbol(net, 15.5)?,
+            bars: if matches!(s.net, Net::Wifi(_)) { Some(symbol("\u{E701}", 15.5)?) } else { None },
             volume: symbol(volume, 15.5)?,
             battery,
             percent,
@@ -1711,6 +1714,9 @@ impl Dock {
         };
         if at.tray.w() > 0.0 {
             put(at.tray.cx() - art.tray.w / 2.0, &art.tray, alpha(ink, 0.85));
+        }
+        if let Some(bars) = &art.bars {
+            put(at.quick.l + 10.0 * u, bars, alpha(ink, 0.32));
         }
         let x = put(at.quick.l + 10.0 * u, &art.net, ink);
         let x = put(x + 9.0 * u, &art.volume, ink);
