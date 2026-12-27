@@ -14,6 +14,14 @@ Download `GlassDock.exe` from the [latest release](https://github.com/eldhosekro
 
 The file is not signed, so Windows may warn you when you open it for the first time. The release page shows its SHA-256 checksum, so you can check that your copy is the right one, or you can [build it yourself](#build-it).
 
+## Watch the video
+
+https://github.com/user-attachments/assets/d69ec89d-e89f-4bd7-a957-ca1540b773b2
+
+"Which laptop is that?" "It's just Windows 11!" In 31 seconds, the old taskbar falls off the screen and Glass Dock takes its place: icons grow under the cursor, a window melts into the dock, and the menu bar, the Start menu, the clock and the settings app each get their moment. All of it is drawn by the app itself, with made-up data.
+
+Turn the sound on. The [full-quality video](https://github.com/eldhosekroy/glass-dock/raw/main/Promo_Video/Glass_Dock_Instagram_Reel.mp4) (41 MB download, 1080 x 1920, 60 frames a second) is in `Promo_Video/`.
+
 ## Use it
 
 Double-click `GlassDock.exe`. The Windows taskbar slides away, and the menu bar and the dock appear, with the apps you had pinned to the taskbar. The first time, the settings open as well.
