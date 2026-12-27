@@ -18,7 +18,7 @@ The file is not signed, so Windows may warn you when you open it for the first t
 
 https://github.com/user-attachments/assets/d69ec89d-e89f-4bd7-a957-ca1540b773b2
 
-"Which laptop is that?" "It's just Windows 11!" In 31 seconds, the old taskbar falls off the screen and Glass Dock takes its place: icons grow under the cursor, a window melts into the dock, and the menu bar, the Start menu, the clock and the settings app each get their moment. All of it is drawn by the app itself, with made-up data.
+"Which laptop is that?" "It's just Windows 11!" In 31 seconds, the old taskbar falls off the screen and Glass Dock takes its place: icons grow under the cursor, a window melts into the dock, and the menu bar, the Start menu, the clock and the settings app each get their moment. What you see of the app is drawn by the app itself, with made-up data.
 
 Turn the sound on. The [full-quality video](https://github.com/eldhosekroy/glass-dock/raw/main/Promo_Video/Glass_Dock_Instagram_Reel.mp4) (41 MB download, 1080 x 1920, 60 frames a second) is in `Promo_Video/`.
 
