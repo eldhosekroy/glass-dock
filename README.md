@@ -2,6 +2,10 @@
 
 # Glass Dock
 
+[![Total downloads](https://img.shields.io/github/downloads/eldhosekroy/glass-dock/total?label=downloads&color=6C4DFF)](https://github.com/eldhosekroy/glass-dock/releases/latest)
+
+[**⬇ Download GlassDock.exe**](https://github.com/eldhosekroy/glass-dock/releases/latest/download/GlassDock.exe) (1 MB, for 64-bit Windows 11, no installer)
+
 Makes Windows 11 look and work like a MacBook. A dock of liquid glass takes the place of the taskbar, a clear menu bar at the top shows Wi-Fi, battery and time, and the Start menu keeps the layout you know from Windows, but in glass. A clock of the same glass can lie on your wallpaper. Icons swell under the cursor and hop when an app starts, and windows pour into the dock when you minimise them. Control Centre, Wi-Fi list, search, calendar and notifications come in the same glass, and everything can be adjusted in the Glass Dock app.
 
 ![The Start menu, the menu bar, the clock and the dock](Preview.png)
@@ -10,9 +14,9 @@ Makes Windows 11 look and work like a MacBook. A dock of liquid glass takes the 
 
 ## Get it
 
-Download `GlassDock.exe` from the [latest release](https://github.com/eldhosekroy/glass-dock/releases/latest) and put it in a folder where it can stay. It needs 64-bit Windows 11; there is nothing to install.
+[Download `GlassDock.exe`](https://github.com/eldhosekroy/glass-dock/releases/latest/download/GlassDock.exe) and put it in a folder where it can stay. It needs 64-bit Windows 11; there is nothing to install. The link always gives you the newest version.
 
-The file is not signed, so Windows may warn you when you open it for the first time. The release page shows its SHA-256 checksum, so you can check that your copy is the right one, or you can [build it yourself](#build-it).
+The file is not signed, so Windows may warn you when you open it for the first time. The [release page](https://github.com/eldhosekroy/glass-dock/releases/latest) shows its SHA-256 checksum, so you can check that your copy is the right one, or you can [build it yourself](#build-it).
 
 ## Watch the video
 
