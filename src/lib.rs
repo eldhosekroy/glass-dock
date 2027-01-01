@@ -23,7 +23,9 @@ pub mod system;
 pub mod taskbar;
 pub mod ui;
 pub mod user;
+pub mod version;
 pub mod wallpaper;
+pub mod winkey;
 pub mod work;
 
 /// A debug build has its own names and settings, so it can be tried out beside

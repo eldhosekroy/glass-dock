@@ -24,6 +24,7 @@ use crate::system::{self, Kind as RadioKind};
 use crate::taskbar::{self, Cover, Peek};
 use crate::ui::{Action, Kit, Look, Page, Slider, Texts};
 use crate::user;
+use crate::version;
 use crate::wallpaper::{self, Area, Loaded, Strip, Wanted};
 use crate::work::{beside, beside_waiting, Button, Event, From, Post};
 use windows::core::Result;
@@ -1204,7 +1205,13 @@ impl Dock {
                     self.refresh_panel();
                 }
             }
-            Event::TimeChanged => self.tick(TIMER_CLOCK),
+            Event::TimeChanged => {
+                self.tick(TIMER_CLOCK);
+                if version::is_ten() {
+                    // The PC may have slept, after which Windows can forget about this.
+                    taskbar::take_windows_key(self.handles.hub, self.settings.is(Switch::WinKey));
+                }
+            }
             Event::Net(net) => {
                 if net != self.status.net {
                     self.status.net = net;
@@ -2078,7 +2085,7 @@ impl Dock {
             }
             Action::NotificationCenter => {
                 self.close_panel();
-                taskbar::press(&[VK_LWIN, VK_N]);
+                taskbar::press(&[VK_LWIN, if version::is_ten() { VK_A } else { VK_N }]);
             }
             Action::OpenNote(i) => {
                 let Some(note) = self.inbox.notes.as_ref().and_then(|n| n.get(i)) else { return };

@@ -1,8 +1,8 @@
 [package]
 name = "glass_dock"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
-description = "A liquid glass dock, menu bar, Start menu and desktop clock for Windows 11, with an app for all settings"
+description = "A liquid glass dock, menu bar, Start menu and desktop clock for Windows 10 and 11, with an app for all settings"
 
 [lib]
 name = "glass_dock"

@@ -10,6 +10,7 @@ use crate::notes::Note;
 use crate::status::{self, Battery, Net, Volume};
 use crate::system::{Kind, Media, MediaKey, Networks, Power, Radios};
 use crate::ui::*;
+use crate::version;
 use windows::core::Result;
 use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 
@@ -278,7 +279,7 @@ pub fn control(mut k: Kit, c: &Controls) -> Result<Page> {
         let text = k.text(&format!("Battery {}%{}", b.percent, if b.charging { ", charging" } else { "" }), 12.0, 500, w / 2.0)?;
         k.left(text, area.l + 15.0 * u, area.cy(), t.ink);
     }
-    let text = k.text("Windows quick settings", 12.0, 500, w / 2.0)?;
+    let text = k.text(if version::is_ten() { "Windows action center" } else { "Windows quick settings" }, 12.0, 500, w / 2.0)?;
     let on = Rect { l: area.r - text.w - 26.0 * u, ..area }.grow(-3.0 * u);
     k.spot(on, 14.0, Action::QuickSettings, Lit::Glow);
     k.middle(text, on.cx(), on.cy(), t.dim);

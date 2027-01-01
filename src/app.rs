@@ -8,6 +8,7 @@ use crate::prefs::{self, Facts, Motions, Section, State, HEAD, INSET, SIDE};
 use crate::settings::Number;
 use crate::taskbar;
 use crate::ui::*;
+use crate::version;
 use crate::wallpaper::{Area, Strip};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -16,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const SIZE: (f32, f32) = (752.0, 560.0);
 /// Left and right of the pages.
 const EDGE: f32 = 22.0;
+/// How round the window is on Windows 10. Windows 11 does that itself.
+const CORNER: f32 = 8.0;
 
 /// What a click or a key asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -387,6 +390,9 @@ impl AppWindow {
         let a = self.area;
         if self.surface.is_none() {
             self.surface = gfx.surface(self.window, a.w as u32, a.h as u32).ok();
+            if let Some(surface) = self.surface.as_ref().filter(|_| version::is_ten()) {
+                let _ = gfx.round(surface, CORNER * self.unit);
+            }
         }
         let mut texts = std::mem::take(&mut self.texts);
         let Some(surface) = &self.surface else { return false };
@@ -463,6 +469,10 @@ impl AppWindow {
             f.outline(spot.area.grow(3.0 * u), spot.radius + 3.0 * u, ring, 0.0, 2.6 * u);
             f.lift = 0.0;
             f.only(None);
+        }
+        if version::is_ten() {
+            // Windows draws no edge there either, and a dark window needs one.
+            f.outline(whole, CORNER * u, theme.line, 0.0, 1.0);
         }
     }
 

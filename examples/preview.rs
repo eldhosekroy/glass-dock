@@ -7,7 +7,8 @@
 //! settings window is app-look, app-dock, app-apps, app-bar, app-start, app-clock
 //! and app-general; "app-bar:200" is scrolled down.
 //! "file&notes" shows two panels at once, and with a "+" at the end a scene is
-//! drawn in light mode. Everything on the panels is made up.
+//! drawn in light mode. Everything on the panels is made up. With --ten as the last
+//! word, it all looks as on Windows 10.
 
 use glass_dock::apps::{self, AppId, Window};
 use glass_dock::bar::Part;
@@ -34,7 +35,11 @@ const MONITOR: Area = Area { x: 0, y: 0, w: 1920, h: 1200 };
 
 fn main() -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.last().is_some_and(|a| a == "--ten") {
+        args.pop();
+        glass_dock::version::pretend_ten();
+    }
     let out = args.first().cloned().unwrap_or_else(|| "preview.png".into());
     let scenes = args.get(1).cloned().unwrap_or_else(|| "control&notes".into());
     let mut all = Vec::new();

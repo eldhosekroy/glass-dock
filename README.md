@@ -4,9 +4,9 @@
 
 [![Total downloads](https://img.shields.io/github/downloads/eldhosekroy/glass-dock/total?label=downloads&color=6C4DFF)](https://github.com/eldhosekroy/glass-dock/releases/latest)
 
-[**⬇ Download GlassDock.exe**](https://github.com/eldhosekroy/glass-dock/releases/latest/download/GlassDock.exe) (1 MB, for 64-bit Windows 11, no installer)
+[**⬇ Download GlassDock.exe**](https://github.com/eldhosekroy/glass-dock/releases/latest/download/GlassDock.exe) (1 MB, for 64-bit Windows 10 and 11, no installer)
 
-Makes Windows 11 look and work like a MacBook. A dock of liquid glass takes the place of the taskbar, a clear menu bar at the top shows Wi-Fi, battery and time, and the Start menu keeps the layout you know from Windows, but in glass. A clock of the same glass can lie on your wallpaper. Icons swell under the cursor and hop when an app starts, and windows pour into the dock when you minimise them. Control Centre, Wi-Fi list, search, calendar and notifications come in the same glass, and everything can be adjusted in the Glass Dock app.
+Makes Windows 10 and 11 look and work like a MacBook. A dock of liquid glass takes the place of the taskbar, a clear menu bar at the top shows Wi-Fi, battery and time, and the Start menu keeps the layout you know from Windows, but in glass. A clock of the same glass can lie on your wallpaper. Icons swell under the cursor and hop when an app starts, and windows pour into the dock when you minimise them. Control Centre, Wi-Fi list, search, calendar and notifications come in the same glass, and everything can be adjusted in the Glass Dock app.
 
 ![The Start menu, the menu bar, the clock and the dock](Preview.png)
 
@@ -14,7 +14,7 @@ Makes Windows 11 look and work like a MacBook. A dock of liquid glass takes the 
 
 ## Get it
 
-[Download `GlassDock.exe`](https://github.com/eldhosekroy/glass-dock/releases/latest/download/GlassDock.exe) and put it in a folder where it can stay. It needs 64-bit Windows 11; there is nothing to install. The link always gives you the newest version.
+[Download `GlassDock.exe`](https://github.com/eldhosekroy/glass-dock/releases/latest/download/GlassDock.exe) and put it in a folder where it can stay. It needs 64-bit Windows 11, or Windows 10 version 2004 or newer (22H2 is best); there is nothing to install. The link always gives you the newest version.
 
 The file is not signed, so Windows may warn you when you open it for the first time. The [release page](https://github.com/eldhosekroy/glass-dock/releases/latest) shows its SHA-256 checksum, so you can check that your copy is the right one, or you can [build it yourself](#build-it).
 
@@ -124,6 +124,8 @@ It draws only while something moves. In between it sleeps, and Windows wakes it 
 - *Recommended* is Windows' own list of recent files, without programs, files in the network and files that are gone. Turn it off under **Start Menu**; if it is off in Windows, it is empty here too.
 - The soft shadow around the clock also catches clicks.
 - It lives on the main screen only.
+- On Windows 10, the symbols are the ones of Windows 10, and the button for Windows' own panel opens the action center. To notice a tap on the Windows key, the dock looks at key presses there; it only tells that tap from everything else, and stores and sends nothing. While an app that runs as administrator is in front, Windows keeps the keys to itself, so the Windows key opens Windows' own Start menu.
+- Windows 10 support is new. It was tested in a Windows 10 mode on a Windows 11 PC, not yet on a real Windows 10 PC.
 - Badges and flashing icons, such as a count of unread messages, are not shown.
 - It never goes online itself. Settings are kept in the registry under `HKEY_CURRENT_USER\Software\GlassDock`.
 
@@ -145,9 +147,9 @@ To see the dock on any picture without starting it:
 cargo run --release --example preview -- out.png "file&notes" C:\path\to\picture.jpg
 ```
 
-Other scenes are `app-look`, `clock`, `start`, `search`, `control` and more; `examples/preview.rs` lists them all.
+Add `--ten` at the end to see it as on Windows 10. Other scenes are `app-look`, `clock`, `start`, `search`, `control` and more; `examples/preview.rs` lists them all.
 
-A build without `--release` is a trial copy: it has its own settings and leaves the taskbar alone, so it can run next to the real dock.
+A build without `--release` is a trial copy: it has its own settings and leaves the taskbar alone, so it can run next to the real dock. Set the environment variable `GLASSDOCK_TEN` to `1`, and a trial copy behaves as on Windows 10.
 
 `cargo run --example list` prints the apps the dock sees, which helps if one shows up twice or without its icon. `cargo run --example logo` draws the logo again.
 
@@ -180,5 +182,6 @@ A build without `--release` is a trial copy: it has its own settings and leaves 
 | `src/apps.rs`, `src/icons.rs` | Finding open and pinned apps, and their icons |
 | `src/status.rs` | Clock, battery, network and volume |
 | `src/taskbar.rs` | Hiding the Windows taskbar and bringing it back |
+| `src/version.rs`, `src/winkey.rs` | What differs on Windows 10: finding out which Windows it is, and the Windows key |
 | `src/main.rs` | The windows, and what wakes the dock |
 | `logo/` | The logo. `GlassDock.ico` is the app icon, which `build.rs` puts into the app, with its name and version. |

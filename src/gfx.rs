@@ -2,9 +2,10 @@
 //! Windows puts the result on screen itself (DirectComposition), see-through
 //! where nothing was drawn.
 
+use crate::version;
 use std::mem::size_of;
 use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Foundation::{COLORREF, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -13,6 +14,7 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA};
 
 macro_rules! shader {
     ($name:literal) => {
@@ -96,6 +98,7 @@ pub struct Gfx {
     comp: IDCompositionDevice,
     d2d: ID2D1DeviceContext,
     dwrite: IDWriteFactory,
+    fonts: Fonts,
     quad: ID3D11VertexShader,
     pour: ID3D11VertexShader,
     glass: ID3D11PixelShader,
@@ -103,6 +106,24 @@ pub struct Gfx {
     plain: ID3D11PixelShader,
     poured: ID3D11PixelShader,
     constants: ID3D11Buffer,
+}
+
+/// The names of the fonts, which Windows 10 has older versions of.
+struct Fonts {
+    symbols: PCWSTR,
+    large: PCWSTR,
+    text: PCWSTR,
+}
+
+impl Fonts {
+    fn choose() -> Fonts {
+        if version::is_ten() {
+            // All symbols the dock uses have the same numbers in both.
+            Fonts { symbols: w!("Segoe MDL2 Assets"), large: w!("Segoe UI"), text: w!("Segoe UI") }
+        } else {
+            Fonts { symbols: w!("Segoe Fluent Icons"), large: w!("Segoe UI Variable Display"), text: w!("Segoe UI Variable Text") }
+        }
+    }
 }
 
 /// A picture on the graphics chip.
@@ -125,7 +146,7 @@ pub struct Surface {
     swap: IDXGISwapChain1,
     target: Option<Target>,
     _shown: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    visual: IDCompositionVisual,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -247,6 +268,7 @@ impl Gfx {
                 comp,
                 d2d,
                 dwrite,
+                fonts: Fonts::choose(),
             })
         }
     }
@@ -267,14 +289,40 @@ impl Gfx {
                 ..Default::default()
             };
             let swap = self.factory.CreateSwapChainForComposition(&self.device, &desc, None)?;
+            // A window that lets clicks through can stay invisible without this. For
+            // all others it does nothing.
+            let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
             let shown = self.comp.CreateTargetForHwnd(window, true)?;
             let visual = self.comp.CreateVisual()?;
             visual.SetContent(&swap)?;
             shown.SetRoot(&visual)?;
             self.comp.Commit()?;
-            let mut surface = Surface { swap, target: None, _shown: shown, _visual: visual };
+            let mut surface = Surface { swap, target: None, _shown: shown, visual };
             surface.target = Some(self.back_buffer(&surface.swap, desc.Width, desc.Height)?);
             Ok(surface)
+        }
+    }
+
+    /// Rounds the corners of a whole window, where Windows does not do that.
+    pub fn round(&self, surface: &Surface, radius: f32) -> Result<()> {
+        unsafe {
+            let (w, h) = (surface.target().w as f32, surface.target().h as f32);
+            let clip = self.comp.CreateRectangleClip()?;
+            clip.SetLeft2(0.0)?;
+            clip.SetTop2(0.0)?;
+            clip.SetRight2(w)?;
+            clip.SetBottom2(h)?;
+            clip.SetTopLeftRadiusX2(radius)?;
+            clip.SetTopLeftRadiusY2(radius)?;
+            clip.SetTopRightRadiusX2(radius)?;
+            clip.SetTopRightRadiusY2(radius)?;
+            clip.SetBottomLeftRadiusX2(radius)?;
+            clip.SetBottomLeftRadiusY2(radius)?;
+            clip.SetBottomRightRadiusX2(radius)?;
+            clip.SetBottomRightRadiusY2(radius)?;
+            surface.visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
+            surface.visual.SetClip(&clip)?;
+            self.comp.Commit()
         }
     }
 
@@ -382,9 +430,9 @@ impl Gfx {
     fn layout(&self, text: &str, font: Font, max: f32, lines: u32) -> Result<(IDWriteTextLayout, u32, u32)> {
         unsafe {
             let family: PCWSTR = match font {
-                Font { symbols: true, .. } => w!("Segoe Fluent Icons"),
-                Font { large: true, .. } => w!("Segoe UI Variable Display"),
-                _ => w!("Segoe UI Variable Text"),
+                Font { symbols: true, .. } => self.fonts.symbols,
+                Font { large: true, .. } => self.fonts.large,
+                _ => self.fonts.text,
             };
             let format = self.dwrite.CreateTextFormat(
                 family, None, DWRITE_FONT_WEIGHT(font.weight), DWRITE_FONT_STYLE_NORMAL,

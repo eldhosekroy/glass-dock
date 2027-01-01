@@ -7,7 +7,9 @@
 //! whatever the reason was.
 
 use crate::registry;
+use crate::version;
 use crate::wallpaper::Area;
+use crate::winkey;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
@@ -143,8 +145,13 @@ pub fn windows_key() -> (bool, bool, bool) {
     ((key(VK_LWIN.0) | key(VK_RWIN.0)) & 0x8000 != 0, down, was)
 }
 
-/// Takes over a tap on the Windows key, or gives it back.
+/// Takes over a tap on the Windows key, or gives it back. Either way, `window` gets
+/// WM_HOTKEY.
 pub fn take_windows_key(window: HWND, on: bool) {
+    if !on {
+        winkey::stop();
+    }
+    let on = on && !(version::is_ten() && winkey::watch(window));
     for (id, key) in [(1, VK_LWIN), (2, VK_RWIN)] {
         unsafe {
             let _ = UnregisterHotKey(window, id);
@@ -183,11 +190,16 @@ pub fn to_front(window: HWND) {
     }
 }
 
-/// Gives the settings window round corners, and a frame that fits its colour.
+/// Gives the settings window round corners, and a frame that fits its colour. On
+/// Windows 10 the window does both itself, so Windows should draw nothing there.
 pub fn dress(window: HWND, dark: bool) {
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
-    let (round, dark) = (DWMWCP_ROUND, BOOL::from(dark));
+    use windows::Win32::Graphics::Dwm::*;
+    let ten = version::is_ten();
+    let (round, dark) = (if ten { DWMWCP_DONOTROUND } else { DWMWCP_ROUND }, BOOL::from(dark));
     unsafe {
+        if ten {
+            let _ = DwmSetWindowAttribute(window, DWMWA_NCRENDERING_POLICY, &DWMNCRP_DISABLED as *const _ as _, 4);
+        }
         let _ = DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
         let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
     }
@@ -344,8 +356,12 @@ unsafe fn covers(window: HWND, dock: Area) -> bool {
     meets && (IsZoomed(window).as_bool() || snapped)
 }
 
-/// The desktop, the Start menu and the like also cover the screen.
-const NOT_APPS: [&str; 6] = ["Progman", "WorkerW", "Shell_TrayWnd", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow", "ForegroundStaging"];
+/// The desktop, the Start menu and the like also cover the screen. The last two are
+/// Task View and Alt + Tab on Windows 10.
+const NOT_APPS: [&str; 8] = [
+    "Progman", "WorkerW", "Shell_TrayWnd", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow", "ForegroundStaging",
+    "MultitaskingViewFrame", "TaskSwitcherWnd",
+];
 
 /// Whether the window in front covers this whole monitor.
 fn full_screen_app(monitor: Area, ours: &[isize]) -> bool {
