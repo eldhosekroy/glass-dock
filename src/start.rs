@@ -13,6 +13,7 @@ use crate::ui::*;
 use crate::user::Recent;
 use crate::wallpaper::{Area, Strip};
 use crate::work::Button;
+use std::time::Instant;
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -65,6 +66,7 @@ const POPULAR: [&str; 18] = [
     "microsoft.windowsterminal",
 ];
 
+#[derive(Clone)]
 pub struct Entry {
     pub pin: Pin,
     /// The name in small letters, for searching.
@@ -73,6 +75,7 @@ pub struct Entry {
 }
 
 /// A file that was opened lately, and its icon.
+#[derive(Clone)]
 pub struct File {
     pub recent: Recent,
     pub icon: Option<Picture>,
@@ -113,6 +116,10 @@ pub struct StartMenu {
     pub entries: Vec<Entry>,
     /// Which list the entries are from, so that late icons find the right one.
     pub list: u32,
+    /// Counts the changes to the apps, the files and the user.
+    version: u32,
+    /// The scale of the sharpest screen on which its icons are shown.
+    pub sharpest: f32,
     /// The pinned ones, and all of them from A to Z, as places in `entries`.
     pub pinned: Vec<usize>,
     sorted: Vec<usize>,
@@ -140,6 +147,8 @@ pub struct StartMenu {
     pub quiet: bool,
     drawn: bool,
     fresh: bool,
+    /// When it was shown.
+    since: Instant,
 }
 
 impl StartMenu {
@@ -158,6 +167,8 @@ impl StartMenu {
             photo: None,
             entries: Vec::new(),
             list: 0,
+            version: 0,
+            sharpest: 0.0,
             pinned: Vec::new(),
             sorted: Vec::new(),
             files: Vec::new(),
@@ -178,6 +189,7 @@ impl StartMenu {
             quiet: false,
             drawn: true,
             fresh: false,
+            since: Instant::now(),
         }
     }
 
@@ -230,8 +242,30 @@ impl StartMenu {
         self.sorted = (0..self.entries.len()).collect();
         self.sorted.sort_by_key(|i| (letter(&self.entries[*i].low), self.entries[*i].low.clone()));
         self.list += 1;
+        self.version += 1;
         self.look_up();
         true
+    }
+
+    /// Shows the same apps, files and user as the Start menu of the main screen.
+    pub fn follow(&mut self, main: &StartMenu) {
+        if self.version == main.version {
+            return;
+        }
+        let same = self.list == main.list && self.entries.len() == main.entries.len();
+        (self.version, self.list) = (main.version, main.list);
+        (self.entries, self.sorted, self.pinned) = (main.entries.clone(), main.sorted.clone(), main.pinned.clone());
+        (self.files, self.user) = (main.files.clone(), main.user.clone());
+        if !same {
+            self.look_up();
+        }
+        self.touch();
+    }
+
+    /// The files or the user have changed.
+    pub fn renew(&mut self) {
+        self.version += 1;
+        self.touch();
     }
 
     /// Shows these apps as pinned. Without a choice of the user, it is what is on
@@ -251,12 +285,13 @@ impl StartMenu {
             }
         }
         self.pinned = pinned;
-        self.touch();
+        self.renew();
     }
 
     pub fn forget_icons(&mut self) {
         self.entries.iter_mut().for_each(|e| e.icon = None);
         self.list += 1;
+        self.version += 1;
     }
 
     /// Apps without an icon, and where to find it.
@@ -269,13 +304,13 @@ impl StartMenu {
     pub fn set_icon(&mut self, gfx: &Gfx, list: u32, i: usize, icon: &Icon) {
         if let (true, Some(entry)) = (list == self.list, self.entries.get_mut(i)) {
             entry.icon = gfx.picture(icon.size, icon.size, &icon.px, true).ok();
-            self.touch();
+            self.renew();
         }
     }
 
     /// How large icons should be loaded, in pixels.
     pub fn icon_side(&self) -> u32 {
-        (40.0 * self.unit).ceil() as u32
+        (40.0 * self.unit.max(self.sharpest)).ceil() as u32
     }
 
     /// Something that it shows has changed.
@@ -332,6 +367,12 @@ impl StartMenu {
 
     pub fn is_open(&self) -> bool {
         self.open.to == 1.0
+    }
+
+    /// It is open and has been on the screen for a moment. Before that, the app from
+    /// before can still count as being in front.
+    pub fn is_settled(&self) -> bool {
+        self.is_open() && self.photo.is_some() && !self.fresh && self.since.elapsed().as_millis() > 250
     }
 
     /// Opens it, and returns which part of the screen has to be photographed for
@@ -541,7 +582,7 @@ impl StartMenu {
                     Some(Place::Foot(i)) => match key {
                         VK_UP => self.body.spots.len().checked_sub(1).map(Place::Body),
                         VK_LEFT => Some(Place::Foot(i.saturating_sub(1))),
-                        _ => Some(Place::Foot((i + 1).min(self.foot.spots.len() - 1))),
+                        _ => Some(Place::Foot((i + 1).min(self.foot.spots.len().saturating_sub(1)))),
                     },
                     Some(Place::Body(i)) => Some(self.body.next(Some(i), key, self.unit).map_or(Place::Body(i), Place::Body)),
                     None => self.body.next(None, key, self.unit).map(Place::Body),
@@ -560,7 +601,7 @@ impl StartMenu {
         let Some(area) = self.body.spots.get(i).map(|s| s.area) else { return };
         // The first ones also bring back the heading above them.
         let (above, below, high) = (42.0 * self.unit, 10.0 * self.unit, self.view().h());
-        self.scroll.to = self.scroll.to.clamp((area.b + below - high).max(0.0), (area.t - above).max(0.0)).min(self.deepest());
+        self.scroll.to = reveal(self.scroll.to, area.t - above, area.b + below, high, self.deepest());
     }
 
     // -----------------------------------------------------------------------
@@ -647,12 +688,16 @@ impl StartMenu {
             self.surface = gfx.surface(self.window, a.w as u32, a.h as u32).ok();
         }
         let mut texts = std::mem::take(&mut self.texts);
-        let Some(surface) = &self.surface else { return (false, false) };
-        self.draw(gfx, &mut gfx.frame(surface.target(), self.unit), &mut texts);
-        let ok = surface.present_after(0);
+        let Some((surface, target)) = self.surface.as_ref().and_then(|s| Some((s, s.target()?))) else {
+            self.hide(); // or it would be open without being seen
+            return (false, false);
+        };
+        self.draw(gfx, &mut gfx.frame(target, self.unit), &mut texts);
+        let ok = surface.present(false);
         self.texts = texts;
         let new = std::mem::take(&mut self.fresh);
         if new {
+            self.since = Instant::now();
             unsafe {
                 let _ = SetWindowPos(self.window, HWND_TOPMOST, a.x, a.y, a.w, a.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
@@ -1086,5 +1131,31 @@ mod tests {
         m.scroll.jump(80.0);
         at(&mut m, 41, HEAD as i32 - 20);
         assert_eq!(m.hot, None);
+    }
+
+    const KEYS: [VIRTUAL_KEY; 10] = [VK_TAB, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_RETURN, VK_TAB, VK_UP];
+
+    #[test]
+    fn keys_work_before_anything_is_drawn() {
+        let mut m = menu(&[]);
+        m.open();
+        for key in KEYS.iter().chain(&KEYS) {
+            m.key(*key);
+        }
+    }
+
+    /// A small screen with large text: an app is higher than the part that is seen.
+    #[test]
+    fn keys_work_on_a_tiny_screen() {
+        for (unit, h) in [(3.0, 480), (2.5, 300), (1.0, 40), (4.0, 1)] {
+            let mut m = with_spots();
+            m.fit(unit, Area { x: 0, y: 0, w: 640, h }, (27, h - 20));
+            m.open();
+            for key in KEYS.iter().chain(&KEYS) {
+                m.key(*key);
+            }
+            m.wheel(-3.0);
+            assert!(m.scroll.to.is_finite());
+        }
     }
 }

@@ -64,6 +64,8 @@ pub struct Facts {
     pub startup: bool,
     /// This PC has a battery.
     pub battery: bool,
+    /// It has more than one screen.
+    pub screens: bool,
     /// The pinned apps, by their numbers on the dock.
     pub pins: Vec<Shown>,
     /// The others that match the search, by their numbers in the Start menu.
@@ -311,6 +313,7 @@ impl Maker<'_, '_> {
         let lines = [
             line("Start with Windows", "", Control::Switch(self.facts.startup, Action::Startup)),
             self.flip("Replace the Windows taskbar", "It comes back when you switch this off or quit.", Switch::Replace),
+            Line { off: !self.facts.screens, ..self.flip("Show on every screen", "Each one gets a dock, a menu bar and a Start menu.", Switch::Screens) },
             self.flip("List Glass Dock with your apps", "So you find these settings in the Start menu.", Switch::Listed),
         ];
         self.card(&lines)?;

@@ -51,7 +51,9 @@ features = [
     "Win32_Storage_Packaging_Appx",
     "Win32_Storage_Xps",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Power",
@@ -77,5 +79,4 @@ opt-level = 1
 opt-level = "s"
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = true

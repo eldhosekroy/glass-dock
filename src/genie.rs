@@ -79,9 +79,10 @@ impl Genie {
         let t = self.t / LENGTH;
         let bend = smooth(t / 0.45);
         let slide = smooth((t - 0.18) / 0.82);
-        let f = gfx.frame(surface.target(), 1.0);
+        let Some(target) = surface.target() else { return false };
+        let f = gfx.frame(target, 1.0);
         f.pour(self.from, self.into, bend, slide, 1.0 - smooth((t - 0.86) / 0.14), &self.picture);
-        surface.present()
+        surface.present(true)
     }
 
     /// Returns false when it is done.

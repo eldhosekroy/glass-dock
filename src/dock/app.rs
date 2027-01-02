@@ -15,6 +15,12 @@ impl Dock {
         }
         self.close_panel();
         self.close_start(false);
+        if self.side {
+            if let Some(home) = &self.home {
+                home.send(Event::AppOpen(section));
+            }
+            return;
+        }
         self.fit_app();
         self.startup = settings::starts_with_windows();
         self.app.show(section);
@@ -64,7 +70,7 @@ impl Dock {
                 new.then(|| (i as u32, entry.pin.name.clone(), entry.icon.clone()))
             }).collect();
         }
-        Facts { settings: self.settings.values(), dark: self.dark, startup: self.startup, battery: self.status.battery.is_some(), pins, others }
+        Facts { settings: self.settings.values(), dark: self.dark, startup: self.startup, battery: self.status.battery.is_some(), screens: self.many, pins, others }
     }
 
     pub(super) fn on_app(&mut self, event: Event) {
@@ -99,8 +105,8 @@ impl Dock {
                 None
             }
             Event::AppClose => Some(Wish::Do(Action::CloseSettings)),
-            Event::AppOpen => {
-                self.open_app(None);
+            Event::AppOpen(section) => {
+                self.open_app(section);
                 None
             }
             _ => None,
@@ -138,7 +144,7 @@ impl Dock {
     }
 
     /// Shows the dock for a moment, so that the change can be seen.
-    fn show_dock(&mut self) {
+    pub(super) fn show_dock(&mut self) {
         if self.away {
             self.away = false;
             self.aim();
@@ -192,7 +198,7 @@ impl Dock {
             self.arrange();
             self.show_dock();
         }
-        self.settings.save();
+        self.save();
         self.app.touch();
     }
 
@@ -213,7 +219,7 @@ impl Dock {
                 self.arrange();
                 self.update_bar();
             }
-            Switch::WinKey => taskbar::take_windows_key(self.handles.hub, self.settings.is(Switch::WinKey)),
+            Switch::WinKey => self.take_windows_key(),
             Switch::Listed => self.list_itself(),
             Switch::Recent => {
                 self.shape_start();
@@ -222,9 +228,10 @@ impl Dock {
             Switch::Clock | Switch::ClockDate => self.change_clock(),
             Switch::ClockLock => self.fit_clock(),
             Switch::Genie | Switch::Hop | Switch::Previews => {}
+            Switch::Screens => self.news.push(News::Screens),
             _ => self.update_bar(),
         }
-        self.settings.save();
+        self.save();
         self.app.touch();
     }
 
@@ -249,7 +256,8 @@ impl Dock {
     pub(super) fn reset(&mut self) {
         let before = self.settings.values();
         self.settings.reset();
-        self.settings.save();
+        self.save();
+        self.news.push(News::Screens);
         if before.is(Switch::Tiles) != self.settings.is(Switch::Tiles) {
             self.renew_icons();
         }
@@ -273,7 +281,7 @@ impl Dock {
         if !self.items.get(to).is_some_and(Item::pinned) {
             return;
         }
-        let (_, places) = self.rest();
+        let (_, places) = self.places();
         let way = places[to].0 - places[from].0;
         self.items.swap(from, to);
         self.items[to].shift.nudge(-way);
@@ -285,6 +293,7 @@ impl Dock {
     /// Closes or minimises the window from its own buttons.
     pub(super) fn act_app(&mut self, action: Action) {
         match action {
+            Action::CloseSettings if self.side => apps::close(self.handles.app.0 as isize),
             Action::CloseSettings => self.close_app(),
             Action::MinimizeSettings => {
                 let window = self.app.handle();

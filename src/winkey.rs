@@ -50,7 +50,7 @@ pub fn watch(window: HWND) -> bool {
         // If it ended by itself, the next call starts a new one.
         let _ = THREAD.compare_exchange(GetCurrentThreadId(), 0, Relaxed, Relaxed);
     };
-    let begun = std::thread::Builder::new().stack_size(64 << 10).spawn(look).is_ok();
+    let begun = std::thread::Builder::new().spawn(look).is_ok();
     let thread = if begun { started.recv().unwrap_or(0) } else { 0 };
     THREAD.store(thread, Relaxed);
     thread != 0

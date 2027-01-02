@@ -395,8 +395,10 @@ impl Dock {
 
     /// Shows what is pinned to the Start menu.
     pub(super) fn pin_start(&mut self) {
-        self.start.set_pins(self.settings.start.as_deref(), &self.settings.pins);
-        self.dirty = true;
+        if !self.side {
+            self.start.set_pins(self.settings.start.as_deref(), &self.settings.pins);
+            self.dirty = true;
+        }
     }
 
     /// Takes over another choice of the user: `first` moves the app to the front.
@@ -412,16 +414,18 @@ impl Dock {
             (false, true) => {}
         }
         self.settings.start = Some(pins);
-        self.settings.save();
+        self.save();
         self.pin_start();
     }
 
     /// Looks for the files opened lately, or forgets them.
     pub(super) fn fetch_files(&mut self) {
-        let Some(post) = self.post.clone() else { return };
+        let Some(post) = self.home.clone() else { return };
         if !self.settings.is(Switch::Recent) {
-            self.start.files.clear();
-            self.start.touch();
+            if !self.side && !self.start.files.is_empty() {
+                self.start.files.clear();
+                self.start.renew();
+            }
             return;
         }
         let side = self.start.icon_side();
@@ -444,13 +448,13 @@ impl Dock {
                 let icon = icon.and_then(|i| self.gfx.picture(i.size, i.size, &i.px, true).ok()).or_else(known);
                 start::File { recent, icon }
             }).collect();
-            self.start.touch();
+            self.start.renew();
             self.dirty = true;
         }
     }
 
     pub(super) fn fetch_user(&self) {
-        let Some(post) = self.post.clone() else { return };
+        let Some(post) = self.home.clone() else { return };
         let side = (28.0 * self.metrics.unit).round() as u32;
         beside(move || post.send(Event::User(user::name(), user::picture(side))));
     }
@@ -474,7 +478,7 @@ impl Dock {
 
     /// Asks Windows which apps there are.
     pub(super) fn list_apps(&self) {
-        let Some(post) = self.post.clone() else { return };
+        let Some(post) = self.home.clone() else { return };
         beside(move || post.send(Event::Apps(apps::installed())));
     }
 

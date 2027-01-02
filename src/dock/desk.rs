@@ -8,7 +8,7 @@ impl Dock {
     pub(super) fn fit_clock(&mut self) {
         let s = &self.settings;
         let form = Form {
-            on: s.is(Switch::Clock),
+            on: s.is(Switch::Clock) && !self.side,
             size: s.get(Number::ClockSize) as usize,
             date: s.is(Switch::ClockDate),
             locked: s.is(Switch::ClockLock),
@@ -117,7 +117,7 @@ impl Dock {
         if let Some((x, y)) = self.face.up() {
             self.settings.set(Number::ClockX, x);
             self.settings.set(Number::ClockY, y);
-            self.settings.save();
+            self.save();
             self.ask_clock_back();
             self.timer(TIMER_TRIM, 4000); // the whole wallpaper is no longer needed
         }

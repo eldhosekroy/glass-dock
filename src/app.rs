@@ -122,8 +122,8 @@ impl AppWindow {
         (self.unit, self.monitor) = (unit, monitor);
         self.texts = Texts::default();
         let edge = (12.0 * unit) as i32;
-        let w = ((SIZE.0 * unit).round() as i32).min(monitor.w - 2 * edge);
-        let h = ((SIZE.1 * unit).round() as i32).min(bottom - top - 2 * edge);
+        let w = ((SIZE.0 * unit).round() as i32).min(monitor.w - 2 * edge).max(1);
+        let h = ((SIZE.1 * unit).round() as i32).min(bottom - top - 2 * edge).max(1);
         self.area = Area { x: monitor.x + (monitor.w - w) / 2, y: top + (bottom - top - h) / 2, w, h };
         self.surface = None;
         self.fresh = self.open;
@@ -312,6 +312,9 @@ impl AppWindow {
             VK_ESCAPE => self.state.query.clear(),
             VK_TAB => {
                 let all = self.side.spots.len() + self.main.spots.len();
+                if all == 0 {
+                    return None; // nothing is drawn yet
+                }
                 let back = held(VK_SHIFT);
                 self.focus = Some(match self.focus {
                     None if back => all - 1,
@@ -345,7 +348,7 @@ impl AppWindow {
         let Some(i) = self.focus.and_then(|i| i.checked_sub(self.side.spots.len())) else { return };
         let Some(area) = self.main.spots.get(i).map(|s| s.area) else { return };
         let (space, high) = (24.0 * self.unit, self.view().h());
-        self.scroll.to = self.scroll.to.clamp((area.b + space - high).max(0.0), (area.t - space).max(0.0)).min(self.deepest());
+        self.scroll.to = reveal(self.scroll.to, area.t - space, area.b + space, high, self.deepest());
     }
 
     // -----------------------------------------------------------------------
@@ -396,8 +399,9 @@ impl AppWindow {
         }
         let mut texts = std::mem::take(&mut self.texts);
         let Some(surface) = &self.surface else { return false };
-        self.draw(gfx, &mut gfx.frame(surface.target(), self.unit), &mut texts, facts);
-        let ok = surface.present_after(0);
+        let Some(target) = surface.target() else { return false };
+        self.draw(gfx, &mut gfx.frame(target, self.unit), &mut texts, facts);
+        let ok = surface.present(false);
         self.texts = texts;
         if std::mem::take(&mut self.fresh) {
             taskbar::dress(self.window, facts.dark);
@@ -578,5 +582,20 @@ mod tests {
         assert_eq!(w.state.query, "nte");
         w.key(VK_ESCAPE);
         assert_eq!(w.state.query, "");
+    }
+
+    #[test]
+    fn keys_work_before_anything_is_drawn_and_on_a_tiny_screen() {
+        let keys = [VK_TAB, VK_RETURN, VK_TAB, VK_TAB, VK_TAB, VK_PRIOR, VK_NEXT, VK_TAB];
+        let mut empty = AppWindow::new(HWND::default());
+        empty.fit(1.0, Area { x: 0, y: 0, w: 1280, h: 800 }, (27, 740));
+        keys.iter().for_each(|k| _ = empty.key(*k));
+        for (unit, h) in [(3.0, 480), (2.5, 200), (4.0, 1)] {
+            let mut w = window();
+            w.fit(unit, Area { x: 0, y: 0, w: 640, h }, (27, h - 20));
+            assert!(w.area().w > 0 && w.area().h > 0);
+            keys.iter().for_each(|k| _ = w.key(*k));
+            assert!(w.scroll.to.is_finite());
+        }
     }
 }

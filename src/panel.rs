@@ -230,15 +230,15 @@ impl Panel {
 
     /// What a click does now.
     pub fn action(&self) -> Option<Action> {
-        self.hot.map(|i| self.page.spots[i].action)
+        Some(self.page.spots.get(self.hot?)?.action)
     }
 
     /// Takes hold of the slider under the cursor.
     pub fn grab(&mut self) {
-        self.held = self.hot.and_then(|i| match &self.page.spots[i] {
-            Spot { action: Action::Slide(which), area, .. } => Some((*which, *area)),
+        self.held = match self.hot.and_then(|i| self.page.spots.get(i)) {
+            Some(Spot { action: Action::Slide(which), area, .. }) => Some((*which, *area)),
             _ => None,
-        });
+        };
     }
 
     pub fn release(&mut self) -> bool {
@@ -264,11 +264,10 @@ impl Panel {
             VK_LEFT => (-1.0, 0.0),
             _ => return,
         };
-        let next = match self.hot {
+        let next = match self.hot.and_then(|i| spots.get(i)) {
             None if dy < 0.0 => Some(spots.len() - 1),
             None => Some(0),
-            Some(now) => {
-                let from = spots[now].area;
+            Some(Spot { area: from, .. }) => {
                 let far = |s: &Spot| {
                     let (x, y) = (s.area.cx() - from.cx(), s.area.cy() - from.cy());
                     let (along, aside) = (x * dx + y * dy, (x * dy).abs() + (y * dx).abs());
@@ -293,9 +292,10 @@ impl Panel {
         self.scroll.step(dt, 0.4);
         self.drawn = true;
         let Some(surface) = &self.surface else { return true };
-        let mut f = gfx.frame(surface.target(), self.unit);
+        let Some(target) = surface.target() else { return false };
+        let mut f = gfx.frame(target, self.unit);
         self.draw(&mut f, (0.0, 0.0));
-        let ok = surface.present_after(0);
+        let ok = surface.present(false);
         self.update_links();
         if std::mem::take(&mut self.fresh) {
             let a = self.area;

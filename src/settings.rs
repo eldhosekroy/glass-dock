@@ -45,10 +45,12 @@ pub enum Switch {
     ClockDate,
     /// It cannot be dragged.
     ClockLock,
+    /// Every screen has a dock and a menu bar, not only the main one.
+    Screens,
 }
 
 /// The name in the registry, and what holds at first.
-const SWITCHES: [(&str, bool); 22] = [
+const SWITCHES: [(&str, bool); 23] = [
     ("Tiles", true),
     ("Genie", true),
     ("Hop", true),
@@ -71,6 +73,7 @@ const SWITCHES: [(&str, bool); 22] = [
     ("Clock", true),
     ("ClockDate", true),
     ("ClockLocked", false),
+    ("AllScreens", true),
 ];
 
 /// What has a value. In the same order as `NUMBERS`.
@@ -253,6 +256,7 @@ mod tests {
         assert_eq!(SWITCHES[Switch::Recent as usize].0, "StartRecent");
         assert_eq!(SWITCHES[Switch::Control as usize].0, "BarControl");
         assert_eq!(SWITCHES[Switch::ClockLock as usize].0, "ClockLocked");
+        assert_eq!(SWITCHES[Switch::Screens as usize].0, "AllScreens");
         assert_eq!(NUMBERS[Number::ClockY as usize].0, "ClockY");
         assert_eq!(NUMBERS[Number::Accent as usize].0, "Accent");
         assert_eq!(NUMBERS[Number::Hide as usize].0, "Hide");

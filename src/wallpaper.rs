@@ -4,6 +4,7 @@
 //! Runs on a short-lived thread, only when the wallpaper or the screen changes.
 
 use crate::registry;
+use crate::screens;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use windows::core::{w, Interface, Result, HSTRING, PCWSTR, PROPVARIANT, PWSTR};
@@ -27,6 +28,20 @@ impl Area {
         let (x, y) = (self.x.min(other.x), self.y.min(other.y));
         let (r, b) = ((self.x + self.w).max(other.x + other.w), (self.y + self.h).max(other.y + other.h));
         Area { x, y, w: r - x, h: b - y }
+    }
+
+    pub fn has(self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    pub fn middle(self) -> (i32, i32) {
+        (self.x + self.w / 2, self.y + self.h / 2)
+    }
+
+    /// How far away a place is, 0 if it lies in here.
+    pub fn distance(self, x: i32, y: i32) -> i32 {
+        let beyond = |v: i32, start: i32, size: i32| (start - v).max(v - (start + size - 1)).max(0);
+        beyond(x, self.x, self.w).saturating_add(beyond(y, self.y, self.h))
     }
 }
 
@@ -294,9 +309,19 @@ impl Current {
         };
         let c = desktop.GetBackgroundColor()?.0;
         self.color = [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
+        // Each screen can have a picture of its own. Screens that are scaled in
+        // different ways can have other places here, so the name of the device counts
+        // as well. If neither helps, it is the closest one.
+        let (name, (x, y)) = (screens::path_of(monitor), monitor.middle());
+        let mut closest = i32::MAX;
         for i in 0..desktop.GetMonitorDevicePathCount()? {
             let Ok(id) = desktop.GetMonitorDevicePathAt(i) else { continue };
-            if desktop.GetMonitorRECT(PCWSTR(id.0)).is_ok_and(|r| Area::from(r) == monitor) {
+            let named = name.as_ref().is_some_and(|n| id.to_string().is_ok_and(|id| id.eq_ignore_ascii_case(n)));
+            // A screen that is not connected now has no place.
+            let on = desktop.GetMonitorRECT(PCWSTR(id.0)).map(Area::from).ok().filter(|a| a.w > 0 && a.h > 0);
+            let far = if named || on == Some(monitor) { -1 } else { on.map_or(i32::MAX, |a| a.distance(x, y)) };
+            if far < closest {
+                closest = far;
                 self.path = desktop.GetWallpaper(PCWSTR(id.0)).map(take_string).unwrap_or_default();
             }
             CoTaskMemFree(Some(id.0 as _));

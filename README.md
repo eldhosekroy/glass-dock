@@ -40,7 +40,7 @@ Double-click `GlassDock.exe`. The Windows taskbar slides away, and the menu bar 
 | **Menu Bar** | From fully clear to frosted, and what is shown in it: menus, sound, battery, percentage, Wi-Fi, search, Control Centre, arrow, day and date |
 | **Start Menu** | Windows key, how many pinned apps are side by side, recent files |
 | **Clock** | Switch the clock on the desktop on or off, its size, 12 or 24 hours, date, lock its place |
-| **General** | Start with Windows, replace the taskbar, list Glass Dock with your apps, reset, quit |
+| **General** | Start with Windows, replace the taskbar, show on every screen, list Glass Dock with your apps, reset, quit |
 
 It also works without a mouse: the arrow keys change the page, Tab and Enter choose, Left and Right move a slider, and Ctrl + W closes the window.
 
@@ -86,9 +86,13 @@ Arrow keys, Tab and Enter work as well. Escape, the Windows key or a click besid
 
 **The dock hides by itself** when a window fills the screen or is snapped to a side. Move the cursor to the lower edge to bring it back. The menu bar stays, and only makes room for full-screen videos and presentations. There, keep the cursor at the upper or lower edge for half a second. With *Hide the dock* in the settings you can also choose *Never* or *Always*.
 
+**With several screens**, each one gets its own dock, menu bar and Start menu, in the size that suits its scaling. They hide on their own, so a film can fill one screen while you work on the other, and a change on one shows on all of them. The Windows key opens the Start menu on the screen with the cursor. Plug a screen in or out at any time; the docks follow within a second. To keep only the main screen, turn off *Show on every screen* under **General**.
+
 **In the Wi-Fi list**, one click joins a network this PC already knows. For a new one the dock opens Windows' own list, so your passwords never pass through the dock. Windows only tells apps which networks are nearby while **Location** is switched on; without it, the dock shows the network in use and a button to Windows' list.
 
-**To get the Windows taskbar back at any time, press Ctrl + Alt + D.** It also comes back by itself when you quit the dock, or if the dock ever crashes: a tiny second process does nothing but wait for that.
+**To get the Windows taskbar back at any time, press Ctrl + Alt + D.** It also comes back by itself when you quit the dock.
+
+**If the dock ever fails**, a tiny second process, which does nothing but wait for that, starts it again. If it keeps failing, the process gives up after five new starts and leaves you with the Windows taskbar. What happened is written to `crashes.txt` in `%LOCALAPPDATA%\GlassDock`: the time, the versions of the app and of Windows, and where in the program it was, nothing about you. It stays on your PC. If you report a crash in the [issues](https://github.com/eldhosekroy/glass-dock/issues), please add that file.
 
 If you turn on **Start with Windows**, keep the `.exe` where it is. After moving it, turn the option off and on again.
 
@@ -104,10 +108,11 @@ Measured with an optimised build on a 14-thread laptop at 1920 x 1200, 60 Hz, pl
 | Processor, dragging a slider in the settings while the dock changes its size | 1.3% of the PC |
 | Processor, opening and closing panels without a pause | 0.4 to 1.1% of the PC, and 2.4% for the Start menu |
 | Memory in Task Manager | 1 to 19 MB at rest; up to 72 MB for a few seconds after starting (91 to 131 MB reserved). 28 MB with the settings open, 1 MB a few seconds after closing them. The first start of a new version, which also opens the settings, took 107 MB for a few seconds. |
+| Each further screen | about 20 MB more reserved and still 0.0% of the PC while nothing happens, measured with a trial copy that pretended to have three screens |
 | Smoothness | 60 frames a second: in version 0.3, 881 frames of the dock and its app list with none late. The first panel after a start can drop one. |
 | From click to panel | it starts to appear after about 35 milliseconds; the Start menu about 75 after letting go of the Windows key |
 | Time to appear | 0.3 seconds, or 2 to 6 seconds the first time a new copy runs |
-| File size | 0.9 MB, nothing to install |
+| File size | 1.1 MB, nothing to install |
 
 It draws only while something moves. In between it sleeps, and Windows wakes it when a window opens, the volume changes, and so on.
 
@@ -123,7 +128,9 @@ It draws only while something moves. In between it sleeps, and Windows wakes it 
 - The dock reads notifications only while the panel is open, and never stores them.
 - *Recommended* is Windows' own list of recent files, without programs, files in the network and files that are gone. Turn it off under **Start Menu**; if it is off in Windows, it is empty here too.
 - The soft shadow around the clock also catches clicks.
-- It lives on the main screen only.
+- The clock, the settings and the small arrow for the icons of background apps are on the main screen only. A window pours into the dock if it is on the same screen; otherwise it is just minimised.
+- Several screens, and starting again after a crash, are newer than the version 0.7.0 that you can download now. They come with the next version; until then you can [build it yourself](#build-it).
+- Several screens were tested by letting the app treat one screen as two to five, with different scaling, not yet on a PC with more than one screen.
 - On Windows 10, the symbols are the ones of Windows 10, and the button for Windows' own panel opens the action center. To notice a tap on the Windows key, the dock looks at key presses there; it only tells that tap from everything else, and stores and sends nothing. While an app that runs as administrator is in front, Windows keeps the keys to itself, so the Windows key opens Windows' own Start menu.
 - Windows 10 support is new. It was tested in a Windows 10 mode on a Windows 11 PC, not yet on a real Windows 10 PC.
 - Badges and flashing icons, such as a count of unread messages, are not shown.
@@ -151,6 +158,8 @@ Add `--ten` at the end to see it as on Windows 10. Other scenes are `app-look`, 
 
 A build without `--release` is a trial copy: it has its own settings and leaves the taskbar alone, so it can run next to the real dock. Set the environment variable `GLASSDOCK_TEN` to `1`, and a trial copy behaves as on Windows 10.
 
+A trial copy can also pretend to have several screens, or fail on purpose: send the message `WM_APP + 9` to its hidden window of the class `GlassDockTrialHub`. `test` and `hub_proc` in `src/main.rs` show what it understands.
+
 `cargo run --example list` prints the apps the dock sees, which helps if one shows up twice or without its icon. `cargo run --example logo` draws the logo again.
 
 ## Change the look
@@ -168,6 +177,7 @@ A build without `--release` is a trial copy: it has its own settings and leaves 
 | `src/app.rs` | The settings window itself: its frame, scrolling, mouse and keys |
 | `src/dock/app.rs` | What happens when a setting changes |
 | `src/settings.rs` | All settings, with their usual values and limits |
+| `src/dock/all.rs`, `src/screens.rs` | A dock for every screen: finding the screens, and keeping their docks in step |
 | `src/dock/top.rs` | What happens when you use the menu bar, the search and the Start menu |
 | `src/art.rs` | The first icon, the Trash and the symbols the app draws itself |
 | `src/pages.rs` | What is on the panels: menus, previews, Control Centre, Wi-Fi, calendar and notifications |
@@ -182,6 +192,7 @@ A build without `--release` is a trial copy: it has its own settings and leaves 
 | `src/apps.rs`, `src/icons.rs` | Finding open and pinned apps, and their icons |
 | `src/status.rs` | Clock, battery, network and volume |
 | `src/taskbar.rs` | Hiding the Windows taskbar and bringing it back |
+| `src/crash.rs` | What happens if the dock fails: the note about it, and starting again |
 | `src/version.rs`, `src/winkey.rs` | What differs on Windows 10: finding out which Windows it is, and the Windows key |
 | `src/main.rs` | The windows, and what wakes the dock |
 | `logo/` | The logo. `GlassDock.ico` is the app icon, which `build.rs` puts into the app, with its name and version. |

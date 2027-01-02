@@ -164,6 +164,7 @@ pub fn watch_network(post: Post) {
 /// The volume of the speakers or headphones in use.
 pub struct Sound {
     devices: IMMDeviceEnumerator,
+    watcher: IMMNotificationClient,
     volume: Option<(IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
     post: Post,
 }
@@ -174,7 +175,7 @@ impl Sound {
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let watcher: IMMNotificationClient = DeviceWatcher { post: post.clone() }.into();
             devices.RegisterEndpointNotificationCallback(&watcher)?;
-            let mut sound = Sound { devices, volume: None, post };
+            let mut sound = Sound { devices, watcher, volume: None, post };
             sound.connect();
             Ok(sound)
         }
@@ -230,6 +231,18 @@ impl Sound {
             if let Ok(muted) = volume.GetMute() {
                 let _ = volume.SetMute(!muted.as_bool(), std::ptr::null());
             }
+        }
+    }
+}
+
+impl Drop for Sound {
+    /// Windows would go on to report changes to something that is no longer there.
+    fn drop(&mut self) {
+        unsafe {
+            if let Some((volume, watcher)) = self.volume.take() {
+                let _ = volume.UnregisterControlChangeNotify(&watcher);
+            }
+            let _ = self.devices.UnregisterEndpointNotificationCallback(&self.watcher);
         }
     }
 }

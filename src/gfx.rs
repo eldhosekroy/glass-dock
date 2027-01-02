@@ -5,7 +5,7 @@
 use crate::version;
 use std::mem::size_of;
 use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HMODULE, HWND};
+use windows::Win32::Foundation::{COLORREF, E_INVALIDARG, E_POINTER, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -144,7 +144,9 @@ pub struct Target {
 /// The visible contents of a window.
 pub struct Surface {
     swap: IDXGISwapChain1,
+    /// Missing only after changing the size has failed; see `Gfx::fit`.
     target: Option<Target>,
+    size: (u32, u32),
     _shown: IDCompositionTarget,
     visual: IDCompositionVisual,
 }
@@ -161,22 +163,47 @@ pub struct Font {
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const ONE_SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
 
+/// How often, and how long apart (in milliseconds), the graphics chip is asked again
+/// after it failed.
+const ASKS: u32 = 12;
+const PAUSE: u64 = 500;
+/// After this many failures in a row, the processor draws instead.
+const TIRED: u32 = 3;
+
+/// What Windows made. It is there whenever Windows said that it worked.
+fn made<T>(it: Option<T>) -> Result<T> {
+    it.ok_or_else(|| E_POINTER.into())
+}
+
 impl Gfx {
+    /// Without a working graphics driver, Windows can draw on the processor.
     pub fn new() -> Result<Gfx> {
+        Gfx::on(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| Gfx::on(D3D_DRIVER_TYPE_WARP))
+    }
+
+    /// The same after the graphics chip has failed this many times in a row. While
+    /// its driver is replaced or starts again, it is gone for some seconds.
+    pub fn again(failures: u32) -> Result<Gfx> {
+        for _ in 0..if failures < TIRED { ASKS } else { 0 } {
+            if let Ok(gfx) = Gfx::on(D3D_DRIVER_TYPE_HARDWARE) {
+                return Ok(gfx);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(PAUSE));
+        }
+        Gfx::on(D3D_DRIVER_TYPE_WARP)
+    }
+
+    fn on(kind: D3D_DRIVER_TYPE) -> Result<Gfx> {
         unsafe {
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT
                 | D3D11_CREATE_DEVICE_SINGLETHREADED
                 | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
             let (mut device, mut ctx) = (None, None);
-            let mut create = |kind| {
-                D3D11CreateDevice(
-                    None, kind, HMODULE::default(), flags, Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0]),
-                    D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx),
-                )
-            };
-            // Without a working graphics driver, Windows can draw on the processor.
-            create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))?;
-            let (device, ctx) = (device.unwrap(), ctx.unwrap());
+            D3D11CreateDevice(
+                None, kind, HMODULE::default(), flags, Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0]),
+                D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx),
+            )?;
+            let (device, ctx): (ID3D11Device, ID3D11DeviceContext) = (made(device)?, made(ctx)?);
             let dxgi: IDXGIDevice3 = device.cast()?;
             dxgi.SetMaximumFrameLatency(1)?;
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
@@ -187,11 +214,11 @@ impl Gfx {
 
             let vertex = |code: &[u8]| {
                 let mut s = None;
-                device.CreateVertexShader(code, None, Some(&mut s)).map(|_| s.unwrap())
+                device.CreateVertexShader(code, None, Some(&mut s)).and_then(|_| made(s))
             };
             let pixel = |code: &[u8]| {
                 let mut s = None;
-                device.CreatePixelShader(code, None, Some(&mut s)).map(|_| s.unwrap())
+                device.CreatePixelShader(code, None, Some(&mut s)).and_then(|_| made(s))
             };
             let sampler = |address, border| {
                 let desc = D3D11_SAMPLER_DESC {
@@ -260,7 +287,7 @@ impl Gfx {
                 sprite: pixel(shader!("sprite"))?,
                 plain: pixel(shader!("plain"))?,
                 poured: pixel(shader!("poured"))?,
-                constants: constants.unwrap(),
+                constants: made(constants)?,
                 device,
                 ctx,
                 dxgi,
@@ -271,6 +298,23 @@ impl Gfx {
                 fonts: Fonts::choose(),
             })
         }
+    }
+
+    /// The graphics chip or its driver is gone, for example after an update. Nothing
+    /// made with it works any more.
+    pub fn lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+
+    /// Gives a window contents of this size, or changes the size of what it has. If
+    /// that fails, it has none.
+    pub fn fit(&self, surface: &mut Option<Surface>, window: HWND, w: u32, h: u32) -> Result<()> {
+        if surface.as_mut().is_some_and(|s| self.resize(s, w, h).is_ok()) {
+            return Ok(());
+        }
+        *surface = None; // a window has room for only one
+        *surface = Some(self.surface(window, w, h)?);
+        Ok(())
     }
 
     /// Gives a window see-through contents of this size.
@@ -297,16 +341,15 @@ impl Gfx {
             visual.SetContent(&swap)?;
             shown.SetRoot(&visual)?;
             self.comp.Commit()?;
-            let mut surface = Surface { swap, target: None, _shown: shown, visual };
-            surface.target = Some(self.back_buffer(&surface.swap, desc.Width, desc.Height)?);
-            Ok(surface)
+            let target = self.back_buffer(&swap, desc.Width, desc.Height)?;
+            Ok(Surface { swap, target: Some(target), size: (desc.Width, desc.Height), _shown: shown, visual })
         }
     }
 
     /// Rounds the corners of a whole window, where Windows does not do that.
     pub fn round(&self, surface: &Surface, radius: f32) -> Result<()> {
         unsafe {
-            let (w, h) = (surface.target().w as f32, surface.target().h as f32);
+            let (w, h) = (surface.size.0 as f32, surface.size.1 as f32);
             let clip = self.comp.CreateRectangleClip()?;
             clip.SetLeft2(0.0)?;
             clip.SetTop2(0.0)?;
@@ -326,9 +369,9 @@ impl Gfx {
         }
     }
 
-    pub fn resize(&self, surface: &mut Surface, w: u32, h: u32) -> Result<()> {
+    fn resize(&self, surface: &mut Surface, w: u32, h: u32) -> Result<()> {
         let (w, h) = (w.max(1), h.max(1));
-        if surface.target.as_ref().is_some_and(|t| (t.w, t.h) == (w, h)) {
+        if surface.target.is_some() && surface.size == (w, h) {
             return Ok(());
         }
         unsafe {
@@ -337,6 +380,7 @@ impl Gfx {
             self.ctx.Flush();
             surface.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
             surface.target = Some(self.back_buffer(&surface.swap, w, h)?);
+            surface.size = (w, h);
         }
         Ok(())
     }
@@ -345,7 +389,7 @@ impl Gfx {
         let texture: ID3D11Texture2D = swap.GetBuffer(0)?;
         let mut rtv = None;
         self.device.CreateRenderTargetView(&texture, None, Some(&mut rtv))?;
-        Ok(Target { rtv: rtv.unwrap(), w, h })
+        Ok(Target { rtv: made(rtv)?, w, h })
     }
 
     unsafe fn texture(&self, w: u32, h: u32, mips: u32, bind: D3D11_BIND_FLAG, extra: D3D11_RESOURCE_MISC_FLAG) -> Result<ID3D11Texture2D> {
@@ -363,19 +407,21 @@ impl Gfx {
         };
         let mut texture = None;
         self.device.CreateTexture2D(&desc, None, Some(&mut texture))?;
-        Ok(texture.unwrap())
+        made(texture)
     }
 
     unsafe fn view(&self, texture: &ID3D11Texture2D, w: u32, h: u32) -> Result<Picture> {
         let mut view = None;
         self.device.CreateShaderResourceView(texture, None, Some(&mut view))?;
-        Ok(Picture { view: view.unwrap(), w: w as f32, h: h as f32 })
+        Ok(Picture { view: made(view)?, w: w as f32, h: h as f32 })
     }
 
     /// Uploads a picture (B, G, R, A, multiplied by alpha). `scales` keeps smaller
     /// copies too, so that it stays smooth at any size.
     pub fn picture(&self, w: u32, h: u32, px: &[u8], scales: bool) -> Result<Picture> {
-        assert_eq!(px.len(), (w * h * 4) as usize);
+        if px.is_empty() || px.len() != w as usize * h as usize * 4 {
+            return Err(E_INVALIDARG.into());
+        }
         unsafe {
             let texture = if scales {
                 self.texture(w, h, 0, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_GENERATE_MIPS)?
@@ -488,7 +534,7 @@ impl Gfx {
                 (desc.Usage, desc.BindFlags, desc.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
                 let mut copy = None;
                 gfx.device.CreateTexture2D(&desc, None, Some(&mut copy))?;
-                let copy = copy.unwrap();
+                let copy: ID3D11Texture2D = made(copy)?;
                 gfx.ctx.CopyResource(&copy, &texture);
                 let mut map = D3D11_MAPPED_SUBRESOURCE::default();
                 gfx.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
@@ -500,7 +546,7 @@ impl Gfx {
                 gfx.ctx.Unmap(&copy, 0);
                 Ok(px)
             };
-            Ok((Target { rtv: rtv.unwrap(), w, h }, read))
+            Ok((Target { rtv: made(rtv)?, w, h }, read))
         }
     }
 
@@ -528,20 +574,16 @@ impl Gfx {
 }
 
 impl Surface {
-    pub fn target(&self) -> &Target {
-        self.target.as_ref().expect("the surface has a size")
+    /// What to draw on. `None` if it cannot be used any more.
+    pub fn target(&self) -> Option<&Target> {
+        self.target.as_ref()
     }
 
-    /// Shows what was drawn, at the screen's next refresh. `false` if the graphics
-    /// device is gone, for example after a driver update.
-    pub fn present(&self) -> bool {
-        self.present_after(1)
-    }
-
-    /// 0 = without waiting, for a window that is shown together with another.
-    pub fn present_after(&self, refreshes: u32) -> bool {
-        let result = unsafe { self.swap.Present(refreshes, DXGI_PRESENT(0)) };
-        result != DXGI_ERROR_DEVICE_REMOVED && result != DXGI_ERROR_DEVICE_RESET
+    /// Shows what was drawn: with `wait` at the screen's next refresh, and without
+    /// for a window that is shown together with another. `false` if that failed, for
+    /// example because the graphics device is gone after a driver update.
+    pub fn present(&self, wait: bool) -> bool {
+        unsafe { self.swap.Present(wait as u32, DXGI_PRESENT(0)) }.is_ok()
     }
 }
 
@@ -710,5 +752,26 @@ impl Frame<'_> {
             ..Default::default()
         };
         self.draw(&self.gfx.pour, 2 * (ROWS + 1), &self.gfx.poured, [Some(picture), None], quad);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_picture_is_an_error_and_not_the_end() {
+        let gfx = Gfx::new().unwrap();
+        assert!(gfx.picture(2, 2, &[0; 16], true).is_ok());
+        assert!(gfx.picture(2, 2, &[0; 15], true).is_err());
+        assert!(gfx.picture(0, 0, &[], true).is_err());
+        assert!(!gfx.lost());
+    }
+
+    /// Without a graphics driver, or when it has failed several times.
+    #[test]
+    fn the_processor_can_draw_too() {
+        let gfx = Gfx::again(TIRED).unwrap();
+        assert!(gfx.picture(1, 1, &[1, 2, 3, 4], true).is_ok());
     }
 }

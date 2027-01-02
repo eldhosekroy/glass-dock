@@ -91,6 +91,8 @@ pub struct Bar {
     cursor: Option<(i32, i32)>,
     /// Its panel is open.
     pub open: Option<Part>,
+    /// On another screen than the main one, where the Windows taskbar has no icons.
+    pub aside: bool,
     drawn: bool,
 }
 
@@ -116,14 +118,16 @@ impl Bar {
             hover: None,
             cursor: None,
             open: None,
+            aside: false,
             drawn: false,
         }
     }
 
     /// Fits it to the screen. Returns `false` if that failed.
-    pub fn fit(&mut self, gfx: &Gfx, unit: f32, monitor: Area) -> bool {
+    /// With `anew`, its window is put in its place even if nothing has changed.
+    pub fn fit(&mut self, gfx: &Gfx, unit: f32, monitor: Area, anew: bool) -> bool {
         let area = Area { h: (HEIGHT * unit).round() as i32, ..monitor };
-        if (unit, area) == (self.unit, self.area) && self.surface.is_some() {
+        if (unit, area) == (self.unit, self.area) && self.surface.is_some() && !anew {
             return true;
         }
         if unit != self.unit {
@@ -134,10 +138,7 @@ impl Bar {
             return true;
         }
         let (w, h) = (area.w as u32, area.h as u32);
-        let done = match &mut self.surface {
-            Some(surface) => gfx.resize(surface, w, h),
-            None => gfx.surface(self.window, w, h).map(|s| self.surface = Some(s)),
-        };
+        let done = gfx.fit(&mut self.surface, self.window, w, h);
         let flags = SWP_NOACTIVATE | if self.hidden { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
         unsafe {
             let _ = SetWindowPos(self.window, HWND_TOPMOST, area.x, area.y, area.w, area.h, flags);
@@ -265,7 +266,7 @@ impl Bar {
             add(Part::Sound, 8.0, vec![(symbol(volume_symbol(status.volume), 14.5)?, 1.0)]);
         }
         // Without the Windows taskbar, a way to it.
-        if settings.is(Switch::Replace) && settings.is(Switch::Tray) {
+        if settings.is(Switch::Replace) && settings.is(Switch::Tray) && !self.aside {
             add(Part::Tray, 8.0, vec![(symbol("\u{E70D}", 10.0)?, 1.0)]);
         }
         let begin = x;
@@ -346,8 +347,9 @@ impl Bar {
     pub fn frame(&mut self, gfx: &Gfx, dt: f32) -> bool {
         self.step(dt);
         let Some(surface) = &self.surface else { return true };
-        self.draw(&mut gfx.frame(surface.target(), self.unit));
-        let ok = surface.present_after(0);
+        let Some(target) = surface.target() else { return false };
+        self.draw(&mut gfx.frame(target, self.unit));
+        let ok = surface.present(false);
         if self.is_away() && !self.shown.moving() {
             self.conceal(true);
         }

@@ -4,11 +4,11 @@
 use crate::apps::Pin;
 use crate::icons::Icon;
 use crate::notes::Note;
+use crate::prefs::Section;
 use crate::status::{Net, Volume};
 use crate::system::{Media, Networks, Radios};
 use crate::user::Recent;
 use crate::wallpaper::{Loaded, Strip};
-use std::sync::mpsc::Sender;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -54,7 +54,7 @@ pub enum Event {
     AppActive(bool),
     AppClose,
     /// The app was started once more: its window should open.
-    AppOpen,
+    AppOpen(Option<Section>),
     /// The Windows key was pressed.
     WinKey,
     Timer(usize),
@@ -115,20 +115,48 @@ pub enum Event {
     Quit,
 }
 
-/// Sends events to the dock from any thread.
+impl Event {
+    /// Once more for the next dock, if this is about the whole PC and so concerns the
+    /// docks on all screens.
+    pub fn for_all(&self) -> Option<Event> {
+        Some(match self {
+            Event::Windows => Event::Windows,
+            Event::Front(window) => Event::Front(*window),
+            Event::Attention(window) => Event::Attention(*window),
+            Event::Wallpaper => Event::Wallpaper,
+            Event::Explorer => Event::Explorer,
+            Event::Cover => Event::Cover,
+            Event::Theme => Event::Theme,
+            Event::TimeChanged => Event::TimeChanged,
+            Event::Battery => Event::Battery,
+            Event::Net(net) => Event::Net(*net),
+            Event::Trash(full) => Event::Trash(*full),
+            _ => return None,
+        })
+    }
+}
+
+/// Which dock an event is for. 0 = the one on the main screen.
+pub type Key = isize;
+
+pub type Sender = std::sync::mpsc::Sender<(Key, Event)>;
+
+/// Sends events to a dock from any thread.
 #[derive(Clone)]
 pub struct Post {
-    sender: Sender<Event>,
+    sender: Sender,
+    to: Key,
     window: isize,
 }
 
 impl Post {
-    pub fn new(sender: Sender<Event>, window: HWND) -> Post {
-        Post { sender, window: window.0 as isize }
+    /// `window` is any window of the thread that receives them.
+    pub fn new(sender: Sender, to: Key, window: HWND) -> Post {
+        Post { sender, to, window: window.0 as isize }
     }
 
     pub fn send(&self, event: Event) {
-        if self.sender.send(event).is_ok() {
+        if self.sender.send((self.to, event)).is_ok() {
             unsafe {
                 let _ = PostMessageW(HWND(self.window as _), WM_WAKE, WPARAM(0), LPARAM(0));
             }
@@ -147,11 +175,38 @@ pub fn beside_waiting(job: impl FnOnce() + Send + 'static) {
 }
 
 fn run(kind: COINIT, job: impl FnOnce() + Send + 'static) {
-    std::thread::spawn(move || unsafe {
+    let job = move || unsafe {
         let com = CoInitializeEx(None, kind);
         job();
         if com.is_ok() {
             CoUninitialize();
         }
-    });
+    };
+    // A PC that is very busy can refuse another thread. Then this is left out, which
+    // is better than ending. The same holds if the job itself fails.
+    let _ = std::thread::Builder::new().spawn(job);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn a_job_that_fails_takes_nothing_else_with_it() {
+        let (sender, results) = channel();
+        beside(|| panic!("on purpose"));
+        beside(move || sender.send(5).unwrap());
+        assert_eq!(results.recv().unwrap(), 5);
+    }
+
+    #[test]
+    fn only_what_concerns_all_screens_goes_to_all() {
+        assert!(Event::Trash(true).for_all().is_some_and(|e| matches!(e, Event::Trash(true))));
+        assert!(Event::Front(8).for_all().is_some_and(|e| matches!(e, Event::Front(8))));
+        assert!(Event::Move(From::Dock, 1, 2).for_all().is_none());
+        assert!(Event::Timer(3).for_all().is_none());
+        assert!(Event::WinKey.for_all().is_none()); // or every Start menu would open
+        assert!(Event::Quit.for_all().is_none());
+    }
 }

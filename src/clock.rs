@@ -178,10 +178,7 @@ impl Clock {
             return true;
         }
         let on = self.area();
-        let done = match &mut self.surface {
-            Some(surface) => gfx.resize(surface, on.w as u32, on.h as u32),
-            None => gfx.surface(self.window, on.w as u32, on.h as u32).map(|s| self.surface = Some(s)),
-        };
+        let done = gfx.fit(&mut self.surface, self.window, on.w as u32, on.h as u32);
         unsafe {
             let flags = SWP_NOACTIVATE | if self.visible { SWP_NOZORDER } else { SWP_SHOWWINDOW };
             let _ = SetWindowPos(self.window, HWND_BOTTOM, on.x, on.y, on.w, on.h, flags);
@@ -393,13 +390,14 @@ impl Clock {
         self.step(dt);
         let on = self.area();
         let Some(surface) = &self.surface else { return true };
-        self.draw(&mut gfx.frame(surface.target(), self.scale), glass);
+        let Some(target) = surface.target() else { return false };
+        self.draw(&mut gfx.frame(target, self.scale), glass);
         if std::mem::take(&mut self.moved) {
             unsafe {
                 let _ = SetWindowPos(self.window, HWND::default(), on.x, on.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
-        let ok = surface.present_after(0);
+        let ok = surface.present(false);
         if !self.form.on && !self.shown.moving() {
             self.put_away();
         }
@@ -460,8 +458,9 @@ impl Clock {
                 Some((_, false)) => put(g, g.x, g.y + (1.0 - t) * drift, t),
             }
         }
-        for (i, g) in old.into_iter().flatten().enumerate() {
-            if !stays(old.unwrap(), &self.face.digits, i) {
+        for (old, i) in old.iter().flat_map(|old| (0..old.len()).map(move |i| (old, i))) {
+            if !stays(old, &self.face.digits, i) {
+                let g = &old[i];
                 put(g, g.x, g.y - t * drift, 1.0 - t);
             }
         }

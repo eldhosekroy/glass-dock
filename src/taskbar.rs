@@ -6,15 +6,17 @@
 //! second small process waits for the dock to end and brings the taskbar back,
 //! whatever the reason was.
 
+use crate::apps;
+use crate::crash;
 use crate::registry;
+use crate::screens;
 use crate::version;
 use crate::wallpaper::Area;
 use crate::winkey;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -29,9 +31,48 @@ fn taskbar() -> Option<HWND> {
     unsafe { FindWindowW(w!("Shell_TrayWnd"), None).ok().filter(|w| !w.is_invalid()) }
 }
 
-/// Whether this window is the taskbar.
+/// The taskbars of the other screens, if the user has them.
+fn others() -> Vec<HWND> {
+    let mut all = Vec::new();
+    unsafe {
+        while let Ok(next) = FindWindowExW(None, all.last().copied().unwrap_or_default(), w!("Shell_SecondaryTrayWnd"), None) {
+            // Windows may take one away in between; then this would go on forever.
+            if next.is_invalid() || all.contains(&next) {
+                break;
+            }
+            all.push(next);
+        }
+    }
+    all
+}
+
+/// All taskbars, the one of the main screen first.
+pub fn all() -> Vec<HWND> {
+    taskbar().into_iter().chain(others()).collect()
+}
+
+/// Whether this window is a taskbar.
 pub fn is_taskbar(window: HWND) -> bool {
-    taskbar() == Some(window)
+    matches!(class_name(window).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+/// There is a dock on every screen, so the other taskbars go as well.
+static EVERYWHERE: AtomicBool = AtomicBool::new(false);
+
+/// Chooses whether the taskbars of the other screens are hidden too, from the next
+/// `hide` on. If not, they come back at once.
+pub fn hide_everywhere(on: bool) {
+    if EVERYWHERE.swap(on, Relaxed) && !on && registry::read_number(KEY, UNDO).is_some() {
+        reveal(&others());
+    }
+}
+
+fn reveal(all: &[HWND]) {
+    for window in all {
+        unsafe {
+            let _ = ShowWindow(*window, SW_SHOWNA);
+        }
+    }
 }
 
 fn bar(window: HWND) -> APPBARDATA {
@@ -62,7 +103,7 @@ pub fn hide() {
 
 /// Makes the taskbar invisible again if Explorer showed it.
 pub fn conceal() {
-    if let Some(window) = taskbar() {
+    for window in if EVERYWHERE.load(Relaxed) { all() } else { taskbar().into_iter().collect() } {
         unsafe {
             if IsWindowVisible(window).as_bool() {
                 let _ = ShowWindowAsync(window, SW_HIDE);
@@ -113,9 +154,7 @@ pub fn peek_state() -> Peek {
 pub fn restore() {
     let Some(before) = registry::read_number(KEY, UNDO) else { return };
     let Some(window) = taskbar() else { return };
-    unsafe {
-        let _ = ShowWindow(window, SW_SHOWNA);
-    }
+    reveal(&all());
     set_hides_itself(window, before != 0);
     registry::delete(KEY, UNDO);
 }
@@ -238,15 +277,6 @@ pub fn reserve_top(window: HWND, monitor: Area, height: i32) {
     }
 }
 
-/// Lower edge of the space for windows on the main screen.
-pub fn work_area_bottom() -> i32 {
-    let mut rect = RECT::default();
-    unsafe {
-        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut rect as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-    }
-    rect.bottom
-}
-
 pub fn release(window: HWND) {
     unsafe { SHAppBarMessage(ABM_REMOVE, &mut bar(window)) };
 }
@@ -307,90 +337,106 @@ pub fn lay_on_desktop(window: HWND) {
     }
 }
 
-/// Finds out what covers the dock's place. `dock` is that place on the screen;
-/// the windows in `ours` do not count.
-pub fn cover(monitor: Area, dock: Area, ours: &[isize]) -> Cover {
-    if full_screen_app(monitor, ours) {
-        return Cover::Screen;
-    }
-    struct Search<'a> {
+/// Finds out what covers the dock's place. `dock` is that place on the screen
+/// `monitor`. The dock's own windows do not count.
+pub fn cover(monitor: Area, dock: Area) -> Cover {
+    struct Search {
+        monitor: Area,
         dock: Area,
-        ours: &'a [isize],
+        /// The app in front is on another screen. Then the first one that lies on
+        /// this screen can still fill it, like a film beside one's work.
+        elsewhere: bool,
         found: Cover,
     }
     unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
         let search = &mut *(search.0 as *mut Search);
-        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() || !covers(window, search.dock) {
+        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+            return true.into();
+        }
+        let (on, dock) = (screens::place_of(window), search.dock);
+        let meets = on.x < dock.x + dock.w && on.x + on.w > dock.x && on.y < dock.y && on.y + on.h > dock.y;
+        let (x, y) = on.middle();
+        let first = search.elsewhere && (meets || search.monitor.has(x, y));
+        if !meets && !first {
             return true.into();
         }
         let class = class_name(window);
-        if class == "Progman" || class == "WorkerW" {
+        if meets && (class == "Progman" || class == "WorkerW") {
             return false.into(); // the desktop hides everything behind it, as after Win + D
+        }
+        let over = meets && covers(window, on, search.monitor);
+        if !over && !first {
+            return true.into();
         }
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
         let passive = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0) != 0;
-        if cloaked != 0 || passive || NOT_APPS.contains(&class.as_str()) || search.ours.contains(&(window.0 as isize)) {
+        if cloaked != 0 || passive || NOT_APPS.contains(&class.as_str()) || apps::is_own(window.0 as isize) {
             return true.into();
         }
-        search.found = Cover::Window;
-        false.into()
+        // Without a title it is no app, but something that only lies over one.
+        if first && GetWindowTextLengthW(window) > 0 {
+            search.elsewhere = false;
+            if fills(window, search.monitor) {
+                search.found = Cover::Screen;
+                return false.into();
+            }
+        }
+        if over {
+            search.found = Cover::Window;
+        }
+        (!over).into()
     }
-    let mut search = Search { dock, ours, found: Cover::None };
+    let front = unsafe { GetForegroundWindow() };
+    if is_full_screen(front, monitor) {
+        return Cover::Screen;
+    }
+    let mut search = Search { monitor, dock, elsewhere: !screens::is_on(front, monitor), found: Cover::None };
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut _ as isize)); // from front to back
     }
     search.found
 }
 
-/// Whether a window is maximised or reaches down over the dock with most of the
+/// Whether a window is maximised or reaches down to the edge with most of the
 /// height of the screen, like one that is snapped to the side.
-unsafe fn covers(window: HWND, dock: Area) -> bool {
-    let mut r = RECT::default();
-    let _ = GetWindowRect(window, &mut r);
-    let meets = r.left < dock.x + dock.w && r.right > dock.x && r.top < dock.y && r.bottom > dock.y;
+fn covers(window: HWND, on: Area, monitor: Area) -> bool {
     // A snapped window ends at the edge, except for its invisible frame. One that
     // was pushed beyond the edge by hand does not count.
-    let bottom = dock.y + dock.h;
-    let snapped = (-2..=16).contains(&(r.bottom - bottom)) && r.bottom - r.top > bottom / 2;
-    meets && (IsZoomed(window).as_bool() || snapped)
+    let beyond = on.y + on.h - (monitor.y + monitor.h);
+    let snapped = (-2..=16).contains(&beyond) && on.h > monitor.h / 2;
+    snapped || unsafe { IsZoomed(window) }.as_bool()
 }
 
 /// The desktop, the Start menu and the like also cover the screen. The last two are
 /// Task View and Alt + Tab on Windows 10.
-const NOT_APPS: [&str; 8] = [
-    "Progman", "WorkerW", "Shell_TrayWnd", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow", "ForegroundStaging",
-    "MultitaskingViewFrame", "TaskSwitcherWnd",
+const NOT_APPS: [&str; 9] = [
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow",
+    "ForegroundStaging", "MultitaskingViewFrame", "TaskSwitcherWnd",
 ];
 
-/// Whether the window in front covers this whole monitor.
-fn full_screen_app(monitor: Area, ours: &[isize]) -> bool {
-    unsafe {
-        let front = GetForegroundWindow();
-        if front.is_invalid() || ours.contains(&(front.0 as isize)) || !IsWindowVisible(front).as_bool() || NOT_APPS.contains(&class_name(front).as_str()) {
-            return false;
-        }
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST), &mut info);
-        let mut rect = RECT::default();
-        let _ = GetWindowRect(front, &mut rect);
-        let covers = rect.left <= monitor.x && rect.top <= monitor.y
-            && rect.right >= monitor.x + monitor.w && rect.bottom >= monitor.y + monitor.h;
-        // A maximised window can reach a few pixels over the edges, but it keeps
-        // its frame.
-        let maximized = IsZoomed(front).as_bool() && GetWindowLongPtrW(front, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
-        covers && Area::from(info.rcMonitor) == monitor && !maximized
-    }
+/// Whether this is an app that covers the whole screen.
+fn is_full_screen(window: HWND, monitor: Area) -> bool {
+    let seen = !window.is_invalid() && unsafe { IsWindowVisible(window) }.as_bool();
+    seen && fills(window, monitor) && !NOT_APPS.contains(&class_name(window).as_str()) && !apps::is_own(window.0 as isize)
 }
 
-/// How a window lies on the screen, in short. It changes when the window is
-/// maximised, snapped or made full screen, but rarely while it is moved.
-pub fn posture(window: HWND, bottom: i32) -> (bool, bool, bool) {
-    let mut r = RECT::default();
-    unsafe {
-        let _ = GetWindowRect(window, &mut r);
-        (IsZoomed(window).as_bool(), (-2..=16).contains(&(r.bottom - bottom)), r.top <= 0)
-    }
+fn fills(window: HWND, monitor: Area) -> bool {
+    let on = screens::place_of(window);
+    // A maximised window can reach a few pixels over the edges, but it keeps its
+    // frame.
+    let maximized = unsafe { IsZoomed(window).as_bool() && GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 };
+    on.with(monitor) == on && !maximized
+}
+
+/// How a window lies on its screen, in short. It changes when the window is
+/// maximised, snapped, made full screen or moved to another screen, but rarely while
+/// it is moved.
+pub type Posture = (i32, i32, bool, bool, bool);
+
+pub fn posture(window: HWND) -> Posture {
+    let (on, m) = (screens::place_of(window), screens::of_window(window));
+    (m.x, m.y, unsafe { IsZoomed(window) }.as_bool(), (-2..=16).contains(&(on.y + on.h - m.y - m.h)), on.y <= m.y)
 }
 
 /// Where the cursor touches the upper (-1) or lower (1) edge of the screen, if
@@ -400,17 +446,18 @@ pub fn cursor_at_edge(monitor: Area) -> Option<(i32, i32)> {
     let known = unsafe { GetCursorInfo(&mut info) }.is_ok() && info.flags == CURSOR_SHOWING;
     let at = info.ptScreenPos;
     let edge = (at.y >= monitor.y + monitor.h - 2) as i32 - (at.y <= monitor.y + 1) as i32;
-    (known && edge != 0 && at.x >= monitor.x && at.x < monitor.x + monitor.w).then_some((edge, at.x))
+    (known && edge != 0 && monitor.has(at.x, at.y)).then_some((edge, at.x))
 }
 
 // ---------------------------------------------------------------------------
 // The guard.
 
-/// Starts the second process, which watches over this one.
-pub fn start_guard() -> Option<HANDLE> {
+/// Starts the second process, which watches over this one. `tries` tells how often
+/// the dock has failed in a row.
+pub fn start_guard(tries: u32) -> Option<HANDLE> {
     unsafe {
         let exe = std::env::current_exe().ok()?;
-        let mut line: Vec<u16> = format!("\"{}\" --guard {}\0", exe.display(), GetCurrentProcessId()).encode_utf16().collect();
+        let mut line: Vec<u16> = format!("\"{}\" --guard {} {tries}\0", exe.display(), GetCurrentProcessId()).encode_utf16().collect();
         let start = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
         let mut process = PROCESS_INFORMATION::default();
         CreateProcessW(&HSTRING::from(exe.as_os_str()), PWSTR(line.as_mut_ptr()), None, None, false, PROCESS_CREATION_FLAGS(0), None, None, &start, &mut process).ok()?;
@@ -423,13 +470,15 @@ pub fn start_guard() -> Option<HANDLE> {
 pub const HUB_CLASS: windows::core::PCWSTR = if crate::TRIAL { w!("GlassDockTrialHub") } else { w!("GlassDockHub") };
 
 /// Runs in the second process: waits for the dock to end, or for Ctrl + Alt + D,
-/// and brings the taskbar back. It sleeps all the time in between.
-pub fn guard(pid: u32) {
+/// and brings the taskbar back. If the dock has failed, it is started again. In
+/// between, this sleeps all the time.
+pub fn guard(pid: u32, tries: u32) {
     unsafe {
-        let Ok(dock) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) else {
+        let Ok(dock) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             restore();
             return;
         };
+        let start = GetTickCount64();
         let _ = RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_D.0 as u32);
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         loop {
@@ -451,10 +500,44 @@ pub fn guard(pid: u32) {
                 }
             }
         }
+        let mut code = 0;
+        if GetExitCodeProcess(dock, &mut code).is_ok() && crash::has_failed(code) {
+            restore();
+            return crash::start_again(tries, (GetTickCount64() - start) / 1000);
+        }
         // A dock that starts again right away takes over the taskbar itself.
         std::thread::sleep(std::time::Duration::from_millis(300));
         if FindWindowW(HUB_CLASS, None).map_or(true, |w| w.is_invalid()) {
             restore();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Screens can lie left of the main one or above it, where numbers are negative.
+    #[test]
+    fn a_window_covers_the_dock_of_its_own_screen() {
+        let none = HWND::default();
+        for monitor in [Area { x: 0, y: 0, w: 1920, h: 1080 }, Area { x: -2560, y: -1440, w: 2560, h: 1440 }, Area { x: 1920, y: 400, w: 1280, h: 1024 }] {
+            let bottom = monitor.y + monitor.h;
+            let window = |h: i32, beyond: i32| Area { x: monitor.x, y: bottom + beyond - h, w: monitor.w / 2, h };
+            assert!(covers(none, window(monitor.h - 30, 0), monitor)); // snapped to the side
+            assert!(covers(none, window(monitor.h - 30, 7), monitor)); // with an invisible frame
+            assert!(!covers(none, window(monitor.h / 3, 0), monitor)); // small
+            assert!(!covers(none, window(monitor.h - 30, 60), monitor)); // pushed over the edge
+            assert!(!covers(none, window(monitor.h - 90, -60), monitor)); // ends above the dock
+            assert!(fills(none, monitor) == (screens::place_of(none).with(monitor) == screens::place_of(none)));
+        }
+    }
+
+    #[test]
+    fn all_taskbars_are_found() {
+        for window in all() {
+            assert!(is_taskbar(window));
+        }
+        assert!(!is_taskbar(HWND::default()));
     }
 }

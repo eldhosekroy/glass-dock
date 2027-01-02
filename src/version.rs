@@ -8,13 +8,18 @@ use std::sync::OnceLock;
 const ELEVEN: u32 = 22_000;
 
 static TEN: OnceLock<bool> = OnceLock::new();
+static BUILD: OnceLock<String> = OnceLock::new();
+
+/// The number of this version of Windows, for example "26200".
+pub fn build() -> &'static str {
+    BUILD.get_or_init(|| registry::read_shared_text(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").unwrap_or_default())
+}
 
 /// Whether this is Windows 10.
 pub fn is_ten() -> bool {
     *TEN.get_or_init(|| {
-        let build = registry::read_shared_text(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber");
         let asked = crate::TRIAL && std::env::var_os("GLASSDOCK_TEN").is_some();
-        asked || build.is_some_and(|b| is_before_eleven(&b))
+        asked || is_before_eleven(build())
     })
 }
 

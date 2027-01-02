@@ -153,6 +153,14 @@ pub fn class_of(handle: isize) -> String {
     String::from_utf16_lossy(&name[..n])
 }
 
+/// Whether this is one of the dock's own windows. Its settings do not count, as they
+/// are an app like any other.
+pub fn is_own(handle: isize) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd(handle), Some(&mut pid)) };
+    pid == std::process::id() && class_of(handle) != "GlassDockApp"
+}
+
 /// Whether this is the desktop, or nothing at all.
 pub fn is_desktop(handle: isize) -> bool {
     handle == 0 || matches!(class_of(handle).as_str(), "Progman" | "WorkerW")
@@ -286,8 +294,17 @@ pub fn close(handle: isize) {
 /// Opens a program, a shortcut, a Store app or a file, like a double-click. Can
 /// take a while.
 pub fn open(target: &str) -> bool {
-    let result = unsafe { ShellExecuteW(None, windows::core::PCWSTR::null(), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };
-    result.0 as isize > 32
+    let target = HSTRING::from(target);
+    // The thread that calls this ends right after. Without NOASYNC, Windows may still
+    // be at work on it then, which can take the whole program down.
+    let mut how = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpFile: windows::core::PCWSTR(target.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut how) }.is_ok()
 }
 
 // ---------------------------------------------------------------------------

@@ -279,6 +279,12 @@ impl Texts {
     }
 }
 
+/// Where something has to be scrolled to, so that all from `top` to `bottom` can be
+/// seen. If that is more than fits, its beginning counts.
+pub fn reveal(now: f32, top: f32, bottom: f32, view: f32, deepest: f32) -> f32 {
+    now.max(bottom - view).min(top).clamp(0.0, deepest.max(0.0))
+}
+
 /// Puts a page together.
 pub struct Kit<'a> {
     pub gfx: &'a Gfx,
@@ -399,5 +405,28 @@ impl<'a> Kit<'a> {
     pub fn finish(mut self, w: f32, h: f32) -> Page {
         self.page.size = (w, h);
         self.page
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_looked_for_comes_into_view() {
+        assert_eq!(reveal(0.0, 300.0, 340.0, 200.0, 800.0), 140.0); // below
+        assert_eq!(reveal(500.0, 300.0, 340.0, 200.0, 800.0), 300.0); // above
+        assert_eq!(reveal(200.0, 300.0, 340.0, 200.0, 800.0), 200.0); // seen already
+        assert_eq!(reveal(0.0, 780.0, 990.0, 200.0, 700.0), 700.0); // no deeper than it goes
+    }
+
+    /// On a small screen with large text, a line can be higher than the window. This
+    /// once ended the whole program.
+    #[test]
+    fn something_larger_than_the_view_shows_its_beginning() {
+        assert_eq!(reveal(0.0, 300.0, 340.0, 20.0, 800.0), 300.0);
+        assert_eq!(reveal(0.0, 300.0, 340.0, -5.0, 800.0), 300.0);
+        assert_eq!(reveal(50.0, 10.0, 40.0, 5.0, 0.0), 0.0);
+        assert_eq!(reveal(50.0, 10.0, 40.0, 5.0, -3.0), 0.0);
     }
 }
