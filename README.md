@@ -133,7 +133,6 @@ It draws only while something moves. In between it sleeps, and Windows wakes it 
 - While the menu bar is set to hide, a line of two pixels at the top edge belongs to it. A click exactly there does not reach the window below.
 - Without the menu bar, you reach the settings by right-clicking an empty part of the dock, and Windows' own panel for Wi-Fi and sound with Windows + A.
 - The clock, the settings and the small arrow for the icons of background apps are on the main screen only. A window pours into the dock if it is on the same screen; otherwise it is just minimised.
-- Several screens, starting again after a crash, and many of the settings, such as the styles and your own pictures, are newer than the version 0.7.0 that you can download now. They come with the next version; until then you can [build it yourself](#build-it).
 - Several screens were tested by letting the app treat one screen as two to five, with different scaling, not yet on a PC with more than one screen.
 - On Windows 10, the symbols are the ones of Windows 10, and the button for Windows' own panel opens the action center. To notice a tap on the Windows key, the dock looks at key presses there; it only tells that tap from everything else, and stores and sends nothing. While an app that runs as administrator is in front, Windows keeps the keys to itself, so the Windows key opens Windows' own Start menu.
 - Windows 10 support is new. It was tested in a Windows 10 mode on a Windows 11 PC, not yet on a real Windows 10 PC.
