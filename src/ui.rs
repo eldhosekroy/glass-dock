@@ -4,7 +4,8 @@
 
 use crate::gfx::*;
 use crate::prefs::Section;
-use crate::settings::{Number, Switch};
+use crate::pictures::Place;
+use crate::settings::{Number, Settings, Switch};
 use crate::system::{Kind, MediaKey, Power};
 use std::collections::HashMap;
 use windows::core::Result;
@@ -25,6 +26,11 @@ pub enum Action {
     Settings(Section),
     Flip(Switch),
     Choose(Number, u32),
+    /// Makes everything look like one of `settings::STYLES`.
+    Style(usize),
+    /// Asks for a picture of the user's own, or takes it away again.
+    Picture(Place),
+    NoPicture(Place),
     /// Light or dark, for all of Windows.
     Dark(bool),
     Startup,
@@ -93,8 +99,16 @@ pub enum Slider {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Look {
     pub dark: bool,
-    /// One of `ACCENTS`.
+    /// One of `ACCENTS`, or after them the user's own.
     pub accent: usize,
+    /// The hue of their own, in degrees.
+    pub hue: u32,
+}
+
+impl Look {
+    pub fn of(dark: bool, settings: &Settings) -> Look {
+        Look { dark, accent: settings.get(Number::Accent) as usize, hue: settings.get(Number::Hue) }
+    }
 }
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -114,6 +128,40 @@ pub const ACCENTS: [(&str, Color, Color); 8] = [
     ("Graphite", rgb(128, 128, 136), rgb(118, 118, 126)),
 ];
 
+/// One of `ACCENTS`, or after them the one with this hue.
+pub fn accent(which: usize, hue: u32, dark: bool) -> Color {
+    match ACCENTS.get(which) {
+        Some((_, on_dark, on_light)) => if dark { *on_dark } else { *on_light },
+        None => own_color(hue, dark),
+    }
+}
+
+/// A strong colour of this hue. Yellow and green look brighter than blue, so they
+/// are made darker until white text stands out as well as on the others.
+fn own_color(hue: u32, dark: bool) -> Color {
+    let pure = |shift: f32| {
+        let k = (shift + hue as f32 / 60.0) % 6.0;
+        1.0 - 0.88 * (k.min(4.0 - k)).clamp(0.0, 1.0)
+    };
+    let c = [pure(5.0), pure(3.0), pure(1.0)];
+    let light = |by: f32| -> f32 { c.iter().zip([0.2126, 0.7152, 0.0722]).map(|(v, k)| (v * by).powf(2.2) * k).sum() };
+    let most = if dark { 0.36 } else { 0.32 };
+    let by = (most / light(1.0)).powf(1.0 / 2.2).min(1.0);
+    [c[0] * by, c[1] * by, c[2] * by, 1.0]
+}
+
+/// Colour and strength of glass that lies on the wallpaper. `tint` is what the user
+/// chose: 0 = no colour, then `ACCENTS`, then their own. `light` is 0 for dark glass
+/// and 1 for bright glass, and `strength` is how strong it is without a colour.
+pub fn glass_color(tint: u32, hue: u32, light: f32, strength: f32) -> Color {
+    let mix = |a: f32, b: f32| a + (b - a) * light;
+    let plain = [mix(0.05, 1.0), mix(0.06, 1.0), mix(0.08, 1.0)];
+    let Some(which) = tint.checked_sub(1) else { return [plain[0], plain[1], plain[2], strength] };
+    let (c, part) = (accent(which as usize, hue, true), 0.80);
+    let c: [f32; 3] = std::array::from_fn(|i| plain[i] * (1.0 - part) + c[i] * part);
+    [c[0], c[1], c[2], 0.26 + 0.70 * strength]
+}
+
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
@@ -130,14 +178,14 @@ pub struct Theme {
 pub const RED: Color = [1.0, 0.27, 0.23, 1.0];
 
 impl Theme {
-    pub fn new(Look { dark, accent }: Look) -> Theme {
+    pub fn new(Look { dark, accent, hue }: Look) -> Theme {
         let v = if dark { 1.0 } else { 0.0 };
         let c = |a: f32| [v, v, v, a];
-        let (_, on_dark, on_light) = ACCENTS[accent.min(ACCENTS.len() - 1)];
+        let accent = self::accent(accent, hue, dark);
         if dark {
-            Theme { dark, ink: c(0.96), dim: c(0.62), glow: c(0.12), cell: c(0.16), line: c(0.14), accent: on_dark }
+            Theme { dark, ink: c(0.96), dim: c(0.62), glow: c(0.12), cell: c(0.16), line: c(0.14), accent }
         } else {
-            Theme { dark, ink: c(0.88), dim: c(0.56), glow: c(0.08), cell: c(0.12), line: c(0.12), accent: on_light }
+            Theme { dark, ink: c(0.88), dim: c(0.56), glow: c(0.08), cell: c(0.12), line: c(0.12), accent }
         }
     }
 
@@ -161,6 +209,8 @@ pub enum Piece {
     /// With a number, it turns white while that spot is lit in the accent colour.
     Text(Picture, f32, f32, Color, Option<usize>),
     Image(Rect, Picture, f32),
+    /// A white picture in another colour.
+    Tinted(Rect, Picture, Color),
     /// Only there while the cursor is on one of these two spots.
     When([usize; 2], Vec<Piece>),
 }
@@ -242,6 +292,7 @@ impl Page {
                     f.text(*x, *y, picture, if lit { WHITE } else { *color });
                 }
                 Piece::Image(area, picture, radius) => f.sprite(*area, picture, &SpriteLook { radius: *radius, ..Default::default() }),
+                Piece::Tinted(area, picture, color) => f.sprite(*area, picture, &SpriteLook { color: *color, ..Default::default() }),
                 Piece::When(spots, inner) => {
                     if hot.is_some_and(|h| spots.contains(&h)) {
                         self.draw_these(inner, f, theme, hot, glass);
@@ -330,6 +381,10 @@ impl<'a> Kit<'a> {
         self.page.pieces.push(Piece::Image(area, picture, radius * self.u));
     }
 
+    pub fn tinted(&mut self, area: Rect, picture: Picture, color: Color) {
+        self.page.pieces.push(Piece::Tinted(area, picture, color));
+    }
+
     /// Something to click on. Returns its number.
     pub fn spot(&mut self, area: Rect, radius: f32, action: Action, lit: Lit) -> usize {
         self.page.spots.push(Spot { area, radius: radius * self.u, action, lit });
@@ -411,6 +466,30 @@ impl<'a> Kit<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn white_text_can_be_read_on_every_colour() {
+        let light = |c: Color| 0.2126 * c[0].powf(2.2) + 0.7152 * c[1].powf(2.2) + 0.0722 * c[2].powf(2.2);
+        let worst = ACCENTS.iter().map(|a| light(a.1)).fold(0.0, f32::max);
+        for hue in 0..360 {
+            for dark in [true, false] {
+                let c = own_color(hue, dark);
+                assert!(light(c) <= worst && c.iter().all(|v| (0.0..=1.0).contains(v)), "{hue}: {c:?}");
+                assert!(c[..3].iter().fold(0.0f32, |m, v| m.max(*v)) > 0.5, "{hue} is too dark: {c:?}");
+            }
+        }
+        // Red, green and blue are where one expects them.
+        let strongest = |hue| { let c = own_color(hue, true); (0..3).max_by(|a, b| c[*a].total_cmp(&c[*b])).unwrap() };
+        assert_eq!([0, 120, 240].map(strongest), [0, 1, 2]);
+    }
+
+    #[test]
+    fn glass_without_a_colour_stays_as_it_was() {
+        assert_eq!(glass_color(0, 200, 0.0, 0.24), [0.05, 0.06, 0.08, 0.24]);
+        assert_eq!(glass_color(0, 200, 1.0, 0.30), [1.0, 1.0, 1.0, 0.30]);
+        let red = glass_color(4, 200, 0.0, 0.24);
+        assert!(red[0] > 2.0 * red[2] && red[3] > 0.24);
+    }
 
     #[test]
     fn what_is_looked_for_comes_into_view() {

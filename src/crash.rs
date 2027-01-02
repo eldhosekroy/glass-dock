@@ -25,8 +25,7 @@ const LONG: u64 = 64 << 10;
 
 /// Where the notes are.
 pub fn file() -> PathBuf {
-    let folder = if crate::TRIAL { "GlassDockTrial" } else { "GlassDock" };
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(folder).join("crashes.txt")
+    crate::folder().join("crashes.txt")
 }
 
 /// The same for Windows, made ready beforehand.

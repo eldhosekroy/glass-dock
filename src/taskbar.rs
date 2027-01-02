@@ -281,6 +281,25 @@ pub fn release(window: HWND) {
     unsafe { SHAppBarMessage(ABM_REMOVE, &mut bar(window)) };
 }
 
+/// The whole window is there again.
+pub fn uncut(window: HWND) {
+    unsafe { windows::Win32::Graphics::Gdi::SetWindowRgn(window, None, false) };
+}
+
+/// Leaves only these areas of a window. Everywhere else, clicks go to what lies below.
+pub fn cut(window: HWND, areas: &[Area]) {
+    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
+    unsafe {
+        let all = CreateRectRgn(0, 0, 0, 0);
+        for a in areas {
+            let one = CreateRectRgn(a.x, a.y, a.x + a.w, a.y + a.h);
+            CombineRgn(all, all, one, RGN_OR);
+            let _ = DeleteObject(one);
+        }
+        SetWindowRgn(window, all, false); // Windows owns the region from here on
+    }
+}
+
 /// What lies where the dock is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cover {

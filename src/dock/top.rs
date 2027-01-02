@@ -54,6 +54,13 @@ impl Dock {
 
     pub(super) fn on_bar(&mut self, event: Event) {
         match event {
+            // Only the line at the edge of the screen is there.
+            Event::Move(..) if self.bar.is_away() => {
+                if self.bar_notices() && !std::mem::replace(&mut self.revealing, true) {
+                    self.timer(TIMER_REVEAL, 160);
+                }
+                return;
+            }
             Event::Move(_, x, y) => {
                 self.stop_timer(TIMER_BAR);
                 if !self.bar.point(Some((x, y))) {
@@ -69,10 +76,11 @@ impl Dock {
             }
             Event::Leave(_) => {
                 self.bar.point(None);
-                if self.cover == Cover::Screen {
+                if self.bar_hides() {
                     self.timer(TIMER_BAR, 700);
                 }
             }
+            _ if self.bar.is_away() => return,
             // Menus open when the button goes down, like on a Mac.
             Event::Down(_, button) => match self.bar.hover {
                 Some(Part::Sound) if button == Button::Middle => {
@@ -495,14 +503,21 @@ impl Dock {
         let Some(post) = self.post.clone() else { return };
         let (missing, list) = (self.start.missing(), self.start.list);
         let (side, tiles) = (self.start.icon_side(), self.settings.is(Switch::Tiles));
+        // The pictures the user chose for apps on the dock are used here too.
+        let missing: Vec<_> = missing.into_iter().map(|(i, places)| {
+            let id = &self.start.entries[i].pin.id;
+            let on_dock = self.items.iter().filter_map(Item::app).find(|a| id.owns(&a.id)).map_or(id, |a| &a.id);
+            (i, places, Some(pictures::of_app(on_dock)).filter(|p| self.own_apps.contains(p)))
+        }).collect();
         beside(move || {
             unsafe {
                 // It is only for later, so everything else goes first.
                 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
             }
-            for (i, places) in missing {
-                if let Some(icon) = places.iter().find_map(|p| icons::load(p).ok()) {
+            for (i, places, own) in missing {
+                let own = own.and_then(|p| pictures::read(&p).ok());
+                if let Some(icon) = own.or_else(|| places.iter().find_map(|p| icons::load(p).ok())) {
                     let icon = if tiles { icons::tile(&icon) } else { icon };
                     post.send(Event::AppIcon(list, i, icons::shrink(icon, side)));
                 }

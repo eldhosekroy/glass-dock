@@ -19,6 +19,7 @@ use crate::motion::*;
 use crate::notes;
 use crate::pages::{self, Controls, Inbox, Row};
 use crate::panel::{Panel, PanelKind, Room};
+use crate::pictures::{self, Own, Place};
 use crate::prefs::Section;
 use crate::scene;
 use crate::screens::{self, Screen};
@@ -27,11 +28,13 @@ use crate::start::{self, StartMenu};
 use crate::status::{self, Battery, Net, Sound, Volume};
 use crate::system::{self, Kind as RadioKind};
 use crate::taskbar::{self, Cover, Peek};
-use crate::ui::{Action, Kit, Look, Page, Slider, Texts};
+use crate::ui::{glass_color, Action, ACCENTS, Kit, Look, Page, Slider, Texts, Theme};
 use crate::user;
 use crate::version;
 use crate::wallpaper::{self, Area, Loaded, Strip, Wanted};
 use crate::work::{beside, beside_waiting, Button, Event, From, Key, Post};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
@@ -51,6 +54,7 @@ const REACH: f32 = 2.7;
 const PAD_X: f32 = 5.0;
 const PAD_TOP: f32 = 6.0;
 const PAD_BOTTOM: f32 = 9.0;
+/// Left and right of a dock that is as wide as the screen.
 const MARGIN: f32 = 6.0;
 /// Free space between the dock and maximised windows.
 const HEADROOM: f32 = 6.0;
@@ -74,6 +78,7 @@ const TIMER_BAR: usize = 12;
 const TIMER_APPS: usize = 13;
 const TIMER_DESK: usize = 14;
 const TIMER_SCREENS: usize = 15;
+const TIMER_REVEAL: usize = 16;
 
 /// A new wallpaper is written in small steps; this long after one, it is worth a look.
 const WALLPAPER_PAUSE: u32 = 60;
@@ -150,6 +155,14 @@ pub struct Metrics {
     pub icon: f32,
     pub gain: f32,
     pub gap: f32,
+    /// Between the dock and the edge of the screen.
+    pub lift: f32,
+    /// How round its corners are.
+    pub corner: f32,
+    /// The unit of the menu bar, which has a size of its own.
+    pub bar: f32,
+    /// The menu bar is always there, so nothing else may lie on its place.
+    pub topped: bool,
     /// There is space for the largest icons. While a slider changes their size, the
     /// surface then stays as it is.
     pub roomy: bool,
@@ -158,11 +171,16 @@ pub struct Metrics {
 impl Metrics {
     pub fn new(unit: f32, monitor: Area, ground: i32, settings: &Settings) -> Metrics {
         let number = |which| settings.get(which) as f32;
+        let icon = (number(Number::Icon) * unit).round();
         Metrics {
             unit,
             monitor,
             ground,
-            icon: (number(Number::Icon) * unit).round(),
+            icon,
+            lift: number(Number::Lift) * unit,
+            corner: (icon + (PAD_TOP + PAD_BOTTOM) * unit) * (number(Number::Corners) / 100.0).max(0.03),
+            bar: unit * number(Number::BarSize) / 100.0,
+            topped: settings.get(Number::BarShow) == 0,
             gain: number(Number::Magnify) / 100.0,
             gap: number(Number::Gap) * unit,
             roomy: false,
@@ -177,25 +195,26 @@ impl Metrics {
     }
     /// What the dock takes from the screen.
     pub fn reserved(&self) -> i32 {
-        (self.glass_height() + (MARGIN + HEADROOM) * self.unit).round() as i32
+        (self.glass_height() + self.lift + HEADROOM * self.unit).round() as i32
     }
     /// The drawing surface also holds enlarged and hopping icons, and labels.
     pub fn height(&self) -> i32 {
         let most = |which: Number| which.range().1 as f32;
         let (icon, gain) = if self.roomy { (most(Number::Icon) * self.unit, most(Number::Magnify) / 100.0) } else { (self.icon, self.gain) };
+        let lift = if self.roomy { most(Number::Lift) * self.unit } else { self.lift };
         let glass = icon + (PAD_TOP + PAD_BOTTOM) * self.unit;
-        (glass + MARGIN * self.unit + icon * (gain + HOP_HEIGHT) + LABEL * self.unit).ceil() as i32
+        (glass + lift + icon * (gain + HOP_HEIGHT) + LABEL * self.unit).ceil() as i32
     }
     /// The surface's place on the screen.
     pub fn surface(&self) -> Area {
         Area { x: self.monitor.x, y: self.ground - self.height(), w: self.monitor.w, h: self.height() }
     }
     fn glass_bottom(&self) -> f32 {
-        self.height() as f32 - MARGIN * self.unit
+        self.height() as f32 - self.lift
     }
     fn strip(&self) -> Area {
         // The glass also shows what lies a little above it.
-        let h = ((self.glass_height() + (MARGIN + 60.0) * self.unit) as i32).min(self.monitor.h);
+        let h = ((self.glass_height() + self.lift + 60.0 * self.unit) as i32).min(self.monitor.h);
         Area { x: self.monitor.x, y: self.ground - h, w: self.monitor.w, h }
     }
 }
@@ -248,6 +267,15 @@ pub struct Dock {
     gfx: Rc<Gfx>,
     surface: Option<Surface>,
     handles: Handles,
+    /// What the user has chosen for the Start button. The one for the menu bar is in
+    /// `bar`.
+    own_start: Option<Own>,
+    /// Counts the changes to both of them.
+    owns: u32,
+    /// The pictures they have chosen for apps.
+    own_apps: HashSet<PathBuf>,
+    /// The cursor is at the edge where the menu bar is hidden.
+    revealing: bool,
     /// Brings events to this dock.
     post: Option<Post>,
     /// The same for the one on the main screen.
@@ -383,7 +411,7 @@ impl Item {
 
 /// An item on the glass, after the wave has moved it.
 #[derive(Clone, Copy)]
-struct Place {
+struct Seat {
     l: f32,
     r: f32,
     scale: f32,
@@ -398,6 +426,10 @@ impl Dock {
         let mut dock = Dock {
             gfx,
             surface: None,
+            own_start: None,
+            owns: 0,
+            own_apps: HashSet::new(),
+            revealing: false,
             home: post.clone(),
             post,
             key: 0,
@@ -464,6 +496,9 @@ impl Dock {
             settings,
         };
         dock.away = dock.settings.get(Number::Hide) == 2;
+        if dock.settings.get(Number::BarShow) == 2 {
+            dock.bar.start_away();
+        }
         dock.shape_start();
         dock.add(Kind::Start);
         for pin in dock.settings.pins.clone() {
@@ -527,7 +562,7 @@ impl Dock {
         self.sound = self.post.clone().and_then(|p| Sound::new(p).ok());
         self.status.volume = self.sound.as_ref().and_then(Sound::read);
         self.status.battery = status::battery();
-        self.status.time = status::clock();
+        self.status.time = self.time();
         self.front = unsafe { GetForegroundWindow() }.0 as isize;
         self.arrange();
         self.sync();
@@ -535,7 +570,7 @@ impl Dock {
         self.away = false;
         self.aim();
         self.timer(TIMER_LEAVE, 2200);
-        self.timer(TIMER_CLOCK, status::until_next_minute());
+        self.timer(TIMER_CLOCK, self.until_it_changes());
         if self.side {
             return; // the rest is the same for all screens
         }
@@ -546,6 +581,9 @@ impl Dock {
                 status::watch_network(post);
             });
         }
+        self.own_apps = pictures::all_apps();
+        self.fetch_own(Place::Bar);
+        self.fetch_own(Place::Start);
         self.look_at_trash();
         system::watch_trash(self.handles.hub, Self::WM_TRASH);
         self.timer(TIMER_TRIM, 4000);
@@ -609,7 +647,11 @@ impl Dock {
         let ground = if !screens::are_real() {
             first.ground // Windows could not keep space free inside a screen
         } else {
-            taskbar::reserve_top(self.handles.bar, monitor, (crate::bar::HEIGHT * unit).round() as i32);
+            if self.settings.get(Number::BarShow) == 0 {
+                taskbar::reserve_top(self.handles.bar, monitor, (crate::bar::HEIGHT * first.bar).round() as i32);
+            } else {
+                taskbar::release(self.handles.bar);
+            }
             if self.settings.get(Number::Hide) == 0 {
                 taskbar::reserve(self.handles.hub, monitor, first.reserved(), Self::WM_SPACE)
             } else {
@@ -620,6 +662,13 @@ impl Dock {
         self.fit(Metrics { ground, ..first });
         self.ask_backdrop();
         self.check_cover();
+        self.aim_bar();
+    }
+
+    /// The lowest place that the menu bar takes, if it is always there.
+    fn top(&self) -> i32 {
+        let bar = self.bar.area();
+        if self.metrics.topped { bar.y + bar.h } else { bar.y }
     }
 
     fn take_windows_key(&self) {
@@ -636,9 +685,9 @@ impl Dock {
         }
         let scaled = metrics.unit != self.metrics.unit || metrics.icon != self.metrics.icon;
         self.metrics = metrics;
-        self.broken |= !self.bar.fit(&self.gfx, metrics.unit, metrics.monitor, anew);
-        let (m, bar) = (metrics.monitor, self.bar.area());
-        self.start.fit(metrics.unit, m, (bar.y + bar.h, m.y + m.h - metrics.reserved()));
+        self.broken |= !self.bar.fit(&self.gfx, metrics.bar, metrics.monitor, anew);
+        let m = metrics.monitor;
+        self.start.fit(metrics.unit, m, (self.top(), m.y + m.h - metrics.reserved()));
         self.fit_clock();
         (self.panel, self.leaving) = (None, None);
         self.texts = Texts::default();
@@ -671,6 +720,7 @@ impl Dock {
     fn make_pictures(&mut self) {
         let u = self.metrics.unit;
         let font = Font { size: 13.0 * u, weight: 500, symbols: false, large: false };
+        let colors = if self.settings.is(Switch::StartColor) { art::shaded(self.accent()) } else { art::BLUE };
         for item in &mut self.items {
             if item.label.is_none() {
                 let name = match &item.kind {
@@ -683,7 +733,11 @@ impl Dock {
             }
             if item.icon.is_none() {
                 match &item.kind {
-                    Kind::Start => item.icon = art::start(&self.gfx).ok(),
+                    Kind::Start => {
+                        let which = art::STARTS[self.settings.get(Number::StartIcon) as usize];
+                        let own = self.own_start.as_ref().filter(|_| which == art::Start::Own).map(|o| o.picture.clone());
+                        item.icon = own.or_else(|| art::start(&self.gfx, which, colors).ok());
+                    }
                     Kind::Trash => item.icon = art::trash(&self.gfx, self.full).ok(),
                     _ => {}
                 }
@@ -876,9 +930,15 @@ impl Dock {
         let Some(post) = self.post.clone().filter(|_| !self.side) else { return };
         let Some(app) = self.item(number).and_then(|i| i.app_mut()) else { return };
         let (places, id, named) = (places(app), app.id.clone(), !app.name.is_empty());
+        let app_id = id.clone();
         let tiles = self.settings.is(Switch::Tiles);
         let dress = move |icon: Option<Icon>| if tiles { icon.map(|i| icons::tile(&i)) } else { icon };
+        let own = Some(pictures::of_app(&app_id)).filter(|p| self.own_apps.contains(p));
         beside(move || {
+            if let Some(icon) = own.and_then(|p| pictures::read(&p).ok()) {
+                let name = (!named).then(|| apps::name_of(&id, window));
+                return post.send(Event::Icon(number, dress(Some(icon)), name));
+            }
             // Explorer sometimes needs a second try, above all right after an app
             // was installed or updated.
             let load = |_| {
@@ -929,6 +989,12 @@ impl Dock {
     /// Shows the same icons and names, and the same Start menu, as the main screen.
     fn mirror(&mut self, main: &Dock) {
         self.start.follow(&main.start);
+        if self.owns != main.owns {
+            self.owns = main.owns;
+            (self.bar.own, self.own_start) = (main.bar.own.clone(), main.own_start.clone());
+            self.draw_start_button();
+            self.update_bar();
+        }
         let new = self.icons != main.icons;
         if !new && !self.items.iter().any(|i| i.app().is_some() && i.icon.is_none()) {
             return;
@@ -960,7 +1026,7 @@ impl Dock {
 
     /// Opens an app that is not running, or another window of it.
     fn launch(&mut self, number: u32) {
-        let (clock, hops) = (self.clock, self.settings.is(Switch::Hop));
+        let (clock, hops) = (self.clock, self.animates(Switch::Hop));
         let Some(item) = self.item(number) else { return };
         let Some(app) = item.app() else { return };
         let places = places(app);
@@ -976,7 +1042,11 @@ impl Dock {
         app.windows.retain(|w| apps::exists(*w));
         match app.windows.as_slice() {
             [] => self.launch(number),
-            [only] if *only == front && !apps::is_minimized(front) => self.minimize(number, front),
+            [only] if *only == front && !apps::is_minimized(front) => {
+                if self.settings.is(Switch::ClickAway) {
+                    self.minimize(number, front);
+                }
+            }
             // Its next window; clicking on walks through all of them.
             [.., last] if app.windows.contains(&front) => apps::show(*last),
             [first, ..] => apps::show(*first),
@@ -987,7 +1057,7 @@ impl Dock {
         let place = self.layout().1.iter().zip(&self.items).find(|(_, i)| i.number == number).map(|(p, _)| *p);
         let m = self.metrics;
         let near = screens::is_on(apps::hwnd(window), m.monitor);
-        if let (true, Some(p)) = (self.settings.is(Switch::Genie) && near, place) {
+        if let (true, Some(p)) = (self.animates(Switch::Genie) && near, place) {
             let area = m.surface();
             let top = area.y as f32 + m.glass_bottom() - (PAD_BOTTOM * m.unit) - m.icon * p.scale;
             let middle = area.x as f32 + (p.l + p.r) / 2.0;
@@ -1030,11 +1100,11 @@ impl Dock {
     }
 
     /// The glass of the dock, and each item as it is drawn.
-    fn layout(&self) -> (Rect, Vec<Place>) {
+    fn layout(&self) -> (Rect, Vec<Seat>) {
         let m = &self.metrics;
         let (_, rest) = self.places();
         let wave = self.wave();
-        let places: Vec<Place> = rest.iter().map(|(l, r)| Place {
+        let places: Vec<Seat> = rest.iter().map(|(l, r)| Seat {
             l: wave.map(*l),
             r: wave.map(*r),
             scale: wave.scale((l + r) / 2.0),
@@ -1086,7 +1156,7 @@ impl Dock {
             all.push(whole(Rect { l, t: glass.t - high, r, b: edge }));
         }
         if all != self.touch_area && !self.handles.touch.is_invalid() {
-            touch_only(self.handles.touch, &all);
+            taskbar::cut(self.handles.touch, &all);
             self.touch_area = all;
         }
     }
@@ -1185,6 +1255,8 @@ impl Dock {
             | Event::Key(From::App, _) | Event::Char(From::App, _) | Event::AppActive(_) | Event::AppClose | Event::AppOpen(_) => self.on_app(event),
             Event::Move(From::Clock, ..) | Event::Leave(From::Clock) | Event::Down(From::Clock, _) | Event::Up(From::Clock, _) | Event::Wheel(From::Clock, _) => self.on_clock(event),
             Event::Badge(icon) => self.set_badge(&icon),
+            Event::Own(place, icon) => self.set_own(place, icon.as_ref()),
+            Event::Picked(place, good) => self.take_picture(place, good),
             Event::Key(..) | Event::Char(..) => {}
             Event::WinKey => {
                 if taskbar::pressed_by_us() {
@@ -1244,7 +1316,7 @@ impl Dock {
             }
             Event::Attention(window) => {
                 let clock = self.clock;
-                let front = if self.settings.is(Switch::Hop) { self.front } else { window };
+                let front = if self.animates(Switch::Hop) { self.front } else { window };
                 let asks = |i: &&mut Item| i.app().is_some_and(|a| a.windows.contains(&window) && !a.windows.contains(&front));
                 if let Some(item) = self.items.iter_mut().find(asks) {
                     if item.hop.is_none() {
@@ -1377,15 +1449,12 @@ impl Dock {
         self.stop_timer(id);
         match id {
             TIMER_CLOCK => {
-                let now = status::clock();
-                if now != self.status.time {
-                    self.status.time = now;
-                    self.update_bar();
-                }
+                self.show_time();
                 self.tell_time();
-                self.timer(TIMER_CLOCK, status::until_next_minute());
-                // Signal strength has no event of its own.
-                if let (Net::Wifi(_), Some(post), false) = (self.status.net, self.post.clone(), self.side) {
+                self.timer(TIMER_CLOCK, self.until_it_changes());
+                // Signal strength has no event of its own. Once a minute is enough.
+                let due = !self.settings.is(Switch::Seconds) || status::until_next_minute() > 58_500;
+                if let (true, Net::Wifi(_), Some(post), false) = (due, self.status.net, self.post.clone(), self.side) {
                     beside(move || post.send(Event::Net(status::network())));
                 }
             }
@@ -1417,7 +1486,7 @@ impl Dock {
                 let glass = self.layout().0.moved(x, 0.0);
                 let at = taskbar::cursor_at_edge(self.metrics.monitor).filter(|(edge, x)| match edge {
                     1 => self.away && glass.l <= *x as f32 && glass.r > *x as f32,
-                    _ => self.bar.is_away(),
+                    _ => self.bar.is_away() && self.settings.get(Number::BarShow) != 2,
                 });
                 self.pushes = match at {
                     Some((edge, _)) if edge == self.pushes.0 => (edge, self.pushes.1 + 1),
@@ -1430,7 +1499,7 @@ impl Dock {
                         self.aim();
                         self.timer(TIMER_LEAVE, 1500);
                     } else {
-                        self.bar.set_away(false);
+                        self.show_menu_bar();
                         self.timer(TIMER_BAR, 1500);
                     }
                     self.pushes = (0, 0);
@@ -1438,9 +1507,19 @@ impl Dock {
                 self.timer(TIMER_EDGE, 150);
             }
             TIMER_BAR => {
-                if self.cover == Cover::Screen && self.bar.hover.is_none() && self.bar.open.is_none() {
-                    self.bar.set_away(true);
-                    self.timer(TIMER_EDGE, 150);
+                if self.bar_hides() && !self.bar.is_used() {
+                    self.bar.set_away(true, self.bar_notices());
+                    if self.cover == Cover::Screen {
+                        self.timer(TIMER_EDGE, 150);
+                    }
+                }
+            }
+            TIMER_REVEAL => {
+                // Only passing by does not count.
+                let at = taskbar::cursor_at_edge(self.metrics.monitor).filter(|(edge, _)| *edge == -1);
+                if let (true, Some((_, x))) = (std::mem::take(&mut self.revealing) && self.bar.is_away(), at) {
+                    self.show_menu_bar();
+                    self.bar.point(Some((x, self.metrics.monitor.y)));
                 }
             }
             TIMER_WIN => {
@@ -1525,12 +1604,14 @@ impl Dock {
         if now == self.cover {
             return;
         }
-        self.cover = now;
+        let before = std::mem::replace(&mut self.cover, now);
         if now == Cover::Screen {
             self.close_panel();
             self.point(None);
         }
-        self.bar.set_away(now == Cover::Screen);
+        if (before == Cover::Screen) != (now == Cover::Screen) {
+            self.aim_bar();
+        }
         let busy = self.hover.is_some() || self.panel.is_some() || self.drag.is_some() || self.start.is_open();
         if !self.hides() {
             self.away = false;
@@ -1549,6 +1630,65 @@ impl Dock {
             1 => self.cover != Cover::None,
             _ => true,
         }
+    }
+
+    /// Whether this animation is wanted, and not all of them are off.
+    fn animates(&self, what: Switch) -> bool {
+        self.settings.is(what) && self.settings.get(Number::Speed) != 3
+    }
+
+    /// Whether the menu bar goes away when it is not used.
+    fn bar_hides(&self) -> bool {
+        self.cover == Cover::Screen || self.settings.get(Number::BarShow) != 0
+    }
+
+    /// Whether it still notices the cursor at the edge then. Over a full-screen app
+    /// nothing of it may be left, so that is found out in another way.
+    fn bar_notices(&self) -> bool {
+        self.cover != Cover::Screen && self.settings.get(Number::BarShow) == 1
+    }
+
+    /// Shows the menu bar or sends it away, as the settings and the app in front ask.
+    fn aim_bar(&mut self) {
+        let edge = self.bar_notices();
+        if edge && !self.bar.is_away() {
+            self.timer(TIMER_BAR, 1800); // a moment later, so that one sees where it goes
+        } else {
+            if self.bar.is_away() && !self.bar_hides() {
+                self.show_menu_bar();
+            }
+            self.bar.set_away(self.bar_hides(), edge);
+        }
+        if self.cover == Cover::Screen {
+            self.timer(TIMER_EDGE, 150);
+        }
+        self.dirty = true;
+    }
+
+    fn show_menu_bar(&mut self) {
+        self.bar.set_away(false, false);
+        if self.settings.is(Switch::Seconds) {
+            self.tick(TIMER_CLOCK); // while nobody sees it, it only counts minutes
+        }
+        self.dirty = true;
+    }
+
+    /// The time for the menu bar.
+    fn time(&self) -> [String; 3] {
+        status::clock(self.settings.get(Number::BarTime), self.settings.is(Switch::Seconds))
+    }
+
+    fn show_time(&mut self) {
+        let now = self.time();
+        if now != self.status.time {
+            self.status.time = now;
+            self.update_bar();
+        }
+    }
+
+    fn until_it_changes(&self) -> u32 {
+        let counts = self.settings.is(Switch::Seconds) && !self.bar.is_away();
+        if counts { status::until_next_second() } else { status::until_next_minute() }
     }
 
     /// Sends the dock into place or below the screen.
@@ -1797,11 +1937,13 @@ impl Dock {
             return;
         }
         self.show_trash();
-        self.make_pictures();
+        self.draw_start_button();
         self.shape_start();
         self.arrange();
+        self.show_time();
         self.update_bar();
-        let seen = [Number::Icon, Number::Magnify, Number::Gap, Number::Glass, Number::Hide];
+        self.timer(TIMER_CLOCK, self.until_it_changes());
+        let seen = [Number::Icon, Number::Magnify, Number::Gap, Number::Glass, Number::Hide, Number::Tint, Number::Corners, Number::Lift, Number::Mark];
         if seen.iter().any(|n| old.get(*n) != new.get(*n)) {
             self.show_dock();
         }
@@ -1890,7 +2032,11 @@ impl Dock {
 
     /// How panels should look.
     fn look(&self) -> Look {
-        Look { dark: self.dark, accent: self.settings.get(Number::Accent) as usize }
+        Look::of(self.dark, &self.settings)
+    }
+
+    fn accent(&self) -> Color {
+        Theme::new(Look { dark: true, ..self.look() }).accent
     }
 
     fn panel_kind(&self) -> Option<PanelKind> {
@@ -1915,7 +2061,7 @@ impl Dock {
         if self.hides() {
             self.timer(TIMER_LEAVE, 500);
         }
-        if self.cover == Cover::Screen {
+        if self.bar_hides() {
             self.timer(TIMER_BAR, 700);
         }
     }
@@ -1941,7 +2087,7 @@ impl Dock {
         let grown = if owner != 0 { m.icon * m.gain + 2.0 * m.unit } else { 0.0 };
         Room {
             left: x + edge,
-            top: self.bar.area().h as f32 + m.monitor.y as f32,
+            top: self.top() as f32,
             right: x + area.w as f32 - edge,
             bottom: y + glass.t - grown - 9.0 * m.unit,
             at: x + match place {
@@ -2216,6 +2362,9 @@ impl Dock {
                 self.change(which, value);
                 self.changed(which);
             }
+            Action::Style(style) => self.dress(style),
+            Action::Picture(place) => self.ask_for_picture(place),
+            Action::NoPicture(place) => self.drop_picture(place),
             Action::Dark(on) if on != self.dark => self.act(Action::DarkMode),
             Action::Dark(_) => {}
             Action::Startup => {
@@ -2411,6 +2560,8 @@ impl Dock {
     /// One image: move, draw, show. With `wait`, it waits until the screen is ready
     /// for the next one.
     fn frame(&mut self, dt: f32, wait: bool) {
+        // Springs follow any pace, so this is all it takes to move faster or slower.
+        let dt = dt * [0.62, 1.0, 1.7, 30.0][self.settings.get(Number::Speed) as usize];
         if std::mem::take(&mut self.unfit) {
             let m = self.metrics;
             self.fit(Metrics { roomy: true, ..Metrics::new(m.unit, m.monitor, m.ground, &self.settings) });
@@ -2442,7 +2593,8 @@ impl Dock {
             ok &= self.app.frame(&self.gfx, dt, &facts);
         }
         if self.face.moving() {
-            ok &= self.face.frame(&self.gfx, dt, self.settings.get(Number::Glass));
+            let tone = self.tone();
+            ok &= self.face.frame(&self.gfx, dt, &tone);
         }
         if let Some(surface) = &self.surface {
             match surface.target() {
@@ -2474,7 +2626,7 @@ impl Dock {
         if scenery {
             f.sprite(Rect::new(back.at.0, back.at.1, back.clean.w, back.clean.h), &back.clean, &SpriteLook::default());
         }
-        let hide = (1.0 - self.shown.at) * (m.glass_height() + (MARGIN + 30.0) * u);
+        let hide = (1.0 - self.shown.at) * (m.glass_height() + m.lift + 30.0 * u);
         if self.shown.at <= 0.001 && !self.shown.moving() {
             return;
         }
@@ -2487,9 +2639,9 @@ impl Dock {
         let strong = if behind.photo { 0.20 } else { 0.0 };
         let strength = frosted(self.settings.get(Number::Glass), 0.02, mix(0.24, 0.30) + strong);
         let look = GlassLook {
-            radius: m.glass_height() * 0.36,
+            radius: m.corner,
             opacity: 1.0,
-            tint: [mix(0.05, 1.0), mix(0.06, 1.0), mix(0.08, 1.0), strength],
+            tint: glass_color(self.settings.get(Number::Tint), self.settings.get(Number::Hue), light, strength),
             rim: 1.0,
             shadow: 0.30,
             glow: self.cursor.map_or((0.0, 0.0, 0.0), |(x, y)| (x, y, 0.8)),
@@ -2521,14 +2673,14 @@ impl Dock {
             }
         }
         for (item, p) in self.items.iter().zip(&places) {
-            if let (Some(label), true) = (&item.label, item.tag.at > 0.004) {
+            if let (Some(label), true) = (&item.label, item.tag.at > 0.004 && self.settings.is(Switch::Names)) {
                 let top = foot - m.icon * p.scale;
                 self.draw_label(&f, (p.l + p.r) / 2.0, top - 10.0 * u, label, item.tag.at);
             }
         }
     }
 
-    fn draw_item(&self, f: &Frame, item: &Item, p: &Place, foot: f32, squeeze: f32, ink: Color) {
+    fn draw_item(&self, f: &Frame, item: &Item, p: &Seat, foot: f32, squeeze: f32, ink: Color) {
         let m = &self.metrics;
         let u = m.unit;
         let room = item.room.at.clamp(0.0, 1.2);
@@ -2548,11 +2700,17 @@ impl Dock {
             let look = SpriteLook { opacity: room.min(1.0), bright: 1.0 - 0.32 * press, shadow: 0.32, ..Default::default() };
             f.sprite(on, icon, &look);
         }
-        let dot = item.dot.at.max(0.0);
-        if dot > 0.01 {
+        let (dot, mark) = (item.dot.at.max(0.0), self.settings.get(Number::Mark));
+        if dot > 0.01 && mark != 2 {
             let small = 3.4 * u * dot.min(1.0);
-            let wide = small + (dot - 1.0).clamp(0.0, 1.2) * 9.0 * u;
-            f.plain(Rect::around(middle, foot + 4.6 * u, wide, small), small, alpha(ink, 0.55 + 0.35 * (dot - 1.0).clamp(0.0, 1.0)), 0.0);
+            let wide = small + if mark == 0 { (dot - 1.0).clamp(0.0, 1.2) * 9.0 * u } else { 0.0 };
+            let front = (dot - 1.0).clamp(0.0, 1.0);
+            let color = if self.settings.is(Switch::MarkColor) {
+                alpha(self.accent(), 0.80 + 0.20 * front)
+            } else {
+                alpha(ink, 0.55 + 0.35 * front)
+            };
+            f.plain(Rect::around(middle, foot + 4.6 * u, wide, small), small, color, 0.0);
         }
     }
 
@@ -2581,7 +2739,7 @@ impl Dock {
             net: Net::Wifi(4),
             volume: Some(Volume { level: 0.6, muted: false }),
             battery: Some(Battery { percent: 82, charging: false }),
-            time: [status::clock()[0].clone(), status::clock()[1].clone(), "9:41".into()],
+            time: [self.time()[0].clone(), self.time()[1].clone(), "9:41".into()],
         };
         self.named = Front { name: "File Explorer".into(), window: 1, item: 1, ..Default::default() };
         self.update_bar();
@@ -2652,20 +2810,6 @@ fn places(app: &App) -> Vec<String> {
 fn ink(light: f32) -> Color {
     let v = 1.0 - 0.93 * light.clamp(0.0, 1.0);
     [v, v, v, 0.96]
-}
-
-/// Makes a window take clicks only in these areas.
-fn touch_only(window: HWND, areas: &[Area]) {
-    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
-    unsafe {
-        let all = CreateRectRgn(0, 0, 0, 0);
-        for a in areas {
-            let one = CreateRectRgn(a.x, a.y, a.x + a.w, a.y + a.h);
-            CombineRgn(all, all, one, RGN_OR);
-            let _ = DeleteObject(one);
-        }
-        SetWindowRgn(window, all, false); // Windows owns the region from here on
-    }
 }
 
 impl Drop for Dock {

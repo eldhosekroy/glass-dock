@@ -4,6 +4,7 @@
 
 use crate::gfx::*;
 use crate::motion::*;
+use crate::ui::glass_color;
 use crate::wallpaper::{Area, Strip};
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
@@ -16,6 +17,8 @@ const PANEL: (f32, f32) = (286.0, 134.0);
 /// Its height without the date.
 const LOW: f32 = 104.0;
 const RADIUS: f32 = 36.0;
+/// Thin, usual and thick digits, and the date that goes with them.
+const WEIGHTS: [(i32, i32); 3] = [(300, 500), (600, 600), (700, 700)];
 /// Around the glass, for its shadow.
 const MARGIN: f32 = 30.0;
 const DIGITS: f32 = 80.0;
@@ -49,8 +52,24 @@ pub struct Form {
     pub date: bool,
     /// It cannot be dragged.
     pub locked: bool,
+    /// Only text, without glass.
+    pub bare: bool,
+    /// One of `WEIGHTS`.
+    pub weight: usize,
+    /// The text has the accent colour.
+    pub colored: bool,
     /// From the left and from the top, `WHOLE` = at the other edge.
     pub place: (u32, u32),
+}
+
+/// The glass and the colours that the user has chosen.
+pub struct Tone {
+    /// How clear or frosted, 0 to 100.
+    pub glass: u32,
+    /// As for `ui::glass_color`.
+    pub tint: u32,
+    pub hue: u32,
+    pub accent: Color,
 }
 
 /// A digit, and where its foot begins.
@@ -149,8 +168,8 @@ impl Clock {
     pub fn fit(&mut self, gfx: &Gfx, unit: f32, monitor: Area, (top, bottom): (i32, i32), form: Form) -> bool {
         let edge = (EDGE * unit).round() as i32;
         let room = Area { x: monitor.x + edge, y: top + edge, w: monitor.w - 2 * edge, h: bottom - top - 2 * edge };
-        let was = self.form;
-        self.form = form;
+        let was = std::mem::replace(&mut self.form, form);
+        self.drawn &= was == form;
         self.shown.to = if form.on { 1.0 } else { 0.0 };
         if !form.on {
             self.drag = None;
@@ -162,7 +181,7 @@ impl Clock {
         let scale = unit * SIZES[form.size.min(SIZES.len() - 1)];
         let high = if form.date { PANEL.1 } else { LOW };
         let panel = place(room, ((PANEL.0 * scale).round() as i32, (high * scale).round() as i32), form.place);
-        let same = (scale, form.date) == (self.scale, was.date) && self.surface.is_some();
+        let same = (scale, form.date, form.weight) == (self.scale, was.date, was.weight) && self.surface.is_some();
         if same && panel == self.panel && room == self.room {
             return true;
         }
@@ -232,7 +251,8 @@ impl Clock {
         let s = self.scale;
         let (w, h) = (self.panel.w as f32, self.panel.h as f32);
         let size = DIGITS * s;
-        let font = |size, large| Font { size, weight: 600, symbols: false, large };
+        let weights = WEIGHTS[self.form.weight.min(WEIGHTS.len() - 1)];
+        let font = |size, large| Font { size, weight: if large { weights.0 } else { weights.1 }, symbols: false, large };
         let mut face = Face::default();
         let high = CAPITAL * size;
         let mut foot = (h + high) / 2.0;
@@ -383,15 +403,14 @@ impl Clock {
         }
     }
 
-    /// Moves it a step further and draws it. `glass` is how clear or frosted the
-    /// user wants glass to be, 0 to 100. Returns `false` if the graphics device is
+    /// Moves it a step further and draws it. Returns `false` if the graphics device is
     /// gone.
-    pub fn frame(&mut self, gfx: &Gfx, dt: f32, glass: u32) -> bool {
+    pub fn frame(&mut self, gfx: &Gfx, dt: f32, tone: &Tone) -> bool {
         self.step(dt);
         let on = self.area();
         let Some(surface) = &self.surface else { return true };
         let Some(target) = surface.target() else { return false };
-        self.draw(&mut gfx.frame(target, self.scale), glass);
+        self.draw(&mut gfx.frame(target, self.scale), tone);
         if std::mem::take(&mut self.moved) {
             unsafe {
                 let _ = SetWindowPos(self.window, HWND::default(), on.x, on.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -412,7 +431,7 @@ impl Clock {
         *self = Clock { words: std::mem::take(&mut self.words), form: self.form, ..Clock::new(self.window) };
     }
 
-    pub fn draw(&self, f: &mut Frame, glass: u32) {
+    pub fn draw(&self, f: &mut Frame, tone: &Tone) {
         let Some(behind) = &self.behind else { return };
         let (s, on) = (self.scale, self.area());
         let edge = (self.panel.x - on.x) as f32;
@@ -428,12 +447,13 @@ impl Clock {
             radius: RADIUS * s,
             opacity: 1.0,
             // Never quite clear, as it carries text.
-            tint: [mix(0.05, 1.0), mix(0.06, 1.0), mix(0.08, 1.0), frosted(glass, 0.12, mix(0.24, 0.30))],
+            tint: glass_color(tone.tint, tone.hue, light, frosted(tone.glass, 0.12, mix(0.24, 0.30))),
             rim: 1.0,
             shadow: 0.24,
             glow,
         };
-        for (behind, opacity) in [(self.before.as_ref(), 1.0), (Some(behind), smooth(self.fade))] {
+        let sheets = if self.form.bare { 2 } else { 0 };
+        for (behind, opacity) in [(self.before.as_ref(), 1.0), (Some(behind), smooth(self.fade))].into_iter().skip(sheets) {
             let Some(Behind { strip, back }) = behind else { continue };
             let back = Backdrop { at: ((strip.area.x - on.x) as f32, (strip.area.y - on.y) as f32), ..back.clone() };
             let shadow = if opacity < 1.0 { 0.0 } else { look.shadow };
@@ -441,7 +461,7 @@ impl Clock {
         }
 
         let v = 1.0 - 0.93 * light;
-        let ink = |strength: f32| [v, v, v, strength];
+        let ink = |strength: f32| if self.form.colored { alpha(tone.accent, strength) } else { [v, v, v, strength] };
         let t = 1.0 - (1.0 - self.turn).powi(3);
         let drift = 0.16 * DIGITS * s;
         let put = |g: &Glyph, x: f32, y: f32, strength: f32| {
@@ -474,6 +494,8 @@ impl Clock {
     fn cast(&self, f: &Frame, picture: &Picture, (x, y): (f32, f32), strength: f32, ink: impl Fn(f32) -> Color) {
         let on = Rect::new(x, y, picture.w, picture.h);
         let dark = (1.0 - 2.0 * self.ink.at.clamp(0.0, 1.0)).max(0.0);
+        // Without glass below it, the text has to stand out by itself.
+        let dark = dark * if self.form.bare { 2.4 } else { 1.0 };
         if dark > 0.0 {
             for far in [1.0, 2.2] {
                 for i in 0..8 {
@@ -558,7 +580,7 @@ mod tests {
         clock
     }
 
-    const FORM: Form = Form { on: true, size: 1, date: true, locked: false, place: (WHOLE, 0) };
+    const FORM: Form = Form { on: true, size: 1, date: true, locked: false, bare: false, weight: 1, colored: false, place: (WHOLE, 0) };
 
     #[test]
     fn all_text_fits_on_the_glass() {

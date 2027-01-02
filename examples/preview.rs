@@ -9,6 +9,9 @@
 //! "file&notes" shows two panels at once, and with a "+" at the end a scene is
 //! drawn in light mode. Everything on the panels is made up. With --ten as the last
 //! word, it all looks as on Windows 10.
+//! "rest@Corners=50@BarIcon=1" is drawn with these settings, called as they are
+//! stored, "@Style=2" looks like a ready-made style, and "@Own=file" puts a picture
+//! at the left end of the menu bar and on the Start button.
 
 use glass_dock::apps::{self, AppId, Window};
 use glass_dock::bar::Part;
@@ -17,6 +20,7 @@ use glass_dock::gfx::Picture;
 use glass_dock::icons::{self, Icon};
 use glass_dock::notes::Note;
 use glass_dock::panel::PanelKind;
+use glass_dock::pictures::{self, Place};
 use glass_dock::prefs::Section;
 use glass_dock::settings::{Number, Settings};
 use glass_dock::start;
@@ -73,15 +77,29 @@ fn round(px: &mut [u8], on: Area, radius: f32) {
 }
 
 fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
+    let (scene, wishes) = scene.split_once('@').unwrap_or((scene, ""));
     let (scene, light) = (scene.trim_end_matches('+'), scene.ends_with('+'));
     let mut settings = Settings::load();
     settings.reset();
     settings.set(Number::Icon, 30);
+    let mut picture = None;
+    for (name, value) in wishes.split('@').filter_map(|w| w.split_once('=')) {
+        let number = value.parse().unwrap_or(0);
+        match name {
+            "Own" => picture = Some(pictures::read(value.as_ref())?),
+            "Style" => settings.dress(number as usize),
+            _ => assert!(settings.name(name, number), "there is no setting called {name}"),
+        }
+    }
     let none = HWND::default;
     let mut dock = Dock::new(Handles { hub: none(), show: none(), touch: none(), panel: none(), bar: none(), start: none(), clock: none(), app: none() }, None, settings.clone())?;
     let metrics = Metrics::new(1.25, MONITOR, 1200, &settings);
     dock.dark = !light;
     dock.fit(metrics);
+    if let Some(picture) = &picture {
+        dock.pretend_picture(Place::Bar, picture);
+        dock.pretend_picture(Place::Start, picture);
+    }
     dock.pretend();
     let load = |want: &Wanted| match wall {
         Some(path) => wallpaper::from_file(path, want),
@@ -130,7 +148,7 @@ fn picture(scene: &str, wall: Option<&str>) -> Result<Vec<u8>> {
         id: i as u32, app: app.into(), title: title.into(), body: body.into(), age, ..Default::default()
     }).collect());
 
-    let (pins, look) = (settings.pins.clone(), Look { dark: !light, accent: 0 });
+    let (pins, look) = (settings.pins.clone(), Look { dark: !light, ..Default::default() });
     let own = |file: &str| std::fs::canonicalize(file).unwrap().to_string_lossy().replace(r"\\?\", "");
     let (text, paint) = (icons::load(&format!(r"{windir}\System32\license.rtf")).ok(), icons::load(&own("Preview.png")).ok());
     let files: Vec<(&str, i64, Option<Icon>)> = vec![

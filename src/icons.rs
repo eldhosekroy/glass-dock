@@ -158,7 +158,7 @@ unsafe fn read_bitmap(bitmap: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
 }
 
 /// The smallest box around everything visible.
-fn bounds(px: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+pub fn bounds(px: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
     let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
     for (i, p) in px.chunks_exact(4).enumerate() {
         if p[3] > 24 {
@@ -171,7 +171,7 @@ fn bounds(px: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)>
 
 /// Icons come with very different empty borders. This cuts them off and centres
 /// the rest, so that all icons in the dock look equally large.
-fn fit(px: &[u8], w: usize, h: usize) -> Icon {
+pub fn fit(px: &[u8], w: usize, h: usize) -> Icon {
     let (l, t, r, b) = bounds(px, w, h).unwrap_or((0, 0, w, h));
     let content = (r - l).max(b - t);
     // A little air stays, so that smooth edges are not cut.

@@ -2,13 +2,15 @@
 //! left, and sound, battery, network and the clock at the right. It is see-through,
 //! unless the settings put some of the blurred wallpaper behind it.
 
-use crate::art;
+use crate::art::{self, Logo};
 use crate::gfx::*;
 use crate::motion::*;
 use crate::pages::{volume_symbol, wifi_symbol};
+use crate::pictures::Own;
 use crate::settings::{Number, Settings, Switch};
 use crate::status::{Battery, Net, Volume};
 use crate::ui::Texts;
+use crate::taskbar;
 use crate::wallpaper::{Area, Strip};
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
@@ -50,12 +52,29 @@ pub struct Status {
     pub time: [String; 3],
 }
 
+/// What is left of it at the edge of the screen, in pixels.
+const EDGE: i32 = 2;
+/// How tall a picture of the user's own may be, and how wide.
+const OWN: (f32, f32) = (17.0, 66.0);
+
+/// How much of its window there is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Seen {
+    Whole,
+    /// A thin line along the edge of the screen, which notices the cursor.
+    Edge,
+    /// Nothing, so that games run undisturbed.
+    Nothing,
+}
+
 struct Cell {
     part: Part,
     l: f32,
     r: f32,
     /// Pictures side by side: where, and how strong.
     art: Vec<(Picture, f32, f32)>,
+    /// A picture of the user's own, and whether it keeps its colours.
+    own: Option<(Picture, Rect, bool)>,
     /// The light behind it while it is open.
     glow: Spring,
     /// At the right of the screen.
@@ -85,7 +104,11 @@ pub struct Bar {
     ink: [Spring; 2],
     /// 0 = above the screen, 1 = in place.
     shown: Spring,
-    hidden: bool,
+    seen: Seen,
+    /// What stays of it while it is away.
+    left: Seen,
+    /// What the user has chosen for its left end.
+    pub own: Option<Own>,
     pub hover: Option<Part>,
     /// Where the cursor is.
     cursor: Option<(i32, i32)>,
@@ -114,7 +137,9 @@ impl Bar {
             light: [0.0; 2],
             ink: [Spring::new(0.0, SOFT); 2],
             shown: Spring::new(1.0, SOFT),
-            hidden: false,
+            seen: Seen::Whole,
+            left: Seen::Nothing,
+            own: None,
             hover: None,
             cursor: None,
             open: None,
@@ -139,10 +164,11 @@ impl Bar {
         }
         let (w, h) = (area.w as u32, area.h as u32);
         let done = gfx.fit(&mut self.surface, self.window, w, h);
-        let flags = SWP_NOACTIVATE | if self.hidden { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
+        let flags = SWP_NOACTIVATE | if self.seen == Seen::Nothing { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
         unsafe {
             let _ = SetWindowPos(self.window, HWND_TOPMOST, area.x, area.y, area.w, area.h, flags);
         }
+        self.cut();
         done.is_ok()
     }
 
@@ -198,15 +224,35 @@ impl Bar {
         let u = self.unit;
         let mut texts = std::mem::take(&mut self.texts);
         texts.limit(120);
-        let mut text = |s: &str, weight: i32| texts.make(gfx, u, s, 13.0, weight, false, 240.0 * u, 1);
-        let cell = |part, l: f32, r: f32, art, right| Cell { part, l, r, art, glow: Spring::new(0.0, SNAPPY), right };
+        let cell = |part, l: f32, r: f32, art, right| Cell { part, l, r, art, own: None, glow: Spring::new(0.0, SNAPPY), right };
         let mut cells = Vec::new();
 
-        let logo = art::logo(gfx, (14.0 * u).round())?;
         let mut x = 8.0 * u;
-        let r = x + logo.w + 20.0 * u;
-        cells.push(cell(Part::Logo, x, r, vec![(logo, x + 10.0 * u, 1.0)], false));
-        x = r;
+        let logo = match art::LOGOS[settings.get(Number::Logo) as usize] {
+            Logo::None => None,
+            Logo::Windows => Some(art::windows(gfx, (14.0 * u).round())?),
+            Logo::Symbol(s) => Some(texts.make(gfx, u, s, 15.5, 400, true, 100.0 * u, 1)?),
+            Logo::Own if self.own.is_some() => None,
+            // Also if the user's own picture is not there, or not yet.
+            Logo::Dock | Logo::Own => Some(art::logo(gfx, (14.0 * u).round())?),
+        };
+        if let Some(logo) = logo {
+            let r = x + logo.w + 20.0 * u;
+            cells.push(cell(Part::Logo, x, r, vec![(logo, x + 10.0 * u, 1.0)], false));
+            x = r;
+        } else if let (Logo::Own, Some(own)) = (art::LOGOS[settings.get(Number::Logo) as usize], &self.own) {
+            // Only what can be seen of it counts, so that all are equally large.
+            let (w, h) = own.fills;
+            let side = (OWN.0 / h.max(0.05)).min(OWN.1 / w.max(0.05)) * u;
+            let r = x + w * side + 18.0 * u;
+            let on = Rect::around(x + 9.0 * u + w * side / 2.0, self.area.h as f32 / 2.0, side, side);
+            let plain = own.plain.clone().filter(|_| settings.is(Switch::LogoPlain));
+            let colored = plain.is_none();
+            let picture = plain.unwrap_or_else(|| own.picture.clone());
+            cells.push(Cell { own: Some((picture, on, colored)), ..cell(Part::Logo, x, r, Vec::new(), false) });
+            x = r;
+        }
+        let mut text = |s: &str, weight: i32| texts.make(gfx, u, s, 13.0, weight, false, 240.0 * u, 1);
         let menus: &[&str] = if settings.is(Switch::Menus) { &MENUS } else { &[] };
         let titles = std::iter::once((Part::App, app, 700)).chain(menus.iter().enumerate().map(|(i, n)| (Part::Menu(i), *n, 450)));
         for (part, name, weight) in titles.filter(|t| !t.1.is_empty()) {
@@ -296,26 +342,52 @@ impl Bar {
         moved
     }
 
-    /// Slides it in or out, for full-screen apps.
-    pub fn set_away(&mut self, away: bool) {
+    /// Slides it in or out. With `edge`, it then still notices the cursor at the edge
+    /// of the screen.
+    pub fn set_away(&mut self, away: bool, edge: bool) {
         self.shown.to = if away { 0.0 } else { 1.0 };
+        self.left = if edge { Seen::Edge } else { Seen::Nothing };
         if !away {
-            self.conceal(false);
+            self.see(Seen::Whole);
+        } else if !self.shown.moving() {
+            self.see(self.left);
         }
+    }
+
+    /// Not there from the beginning.
+    pub fn start_away(&mut self) {
+        self.shown.jump(0.0);
+        self.see(Seen::Nothing);
     }
 
     pub fn is_away(&self) -> bool {
         self.shown.to == 0.0
     }
 
-    /// Takes its window off the screen completely, so that games run undisturbed.
-    fn conceal(&mut self, on: bool) {
-        if self.hidden != on {
-            self.hidden = on;
+    /// The cursor is somewhere on it, or it is in use.
+    pub fn is_used(&self) -> bool {
+        self.cursor.is_some() || self.open.is_some()
+    }
+
+    fn see(&mut self, seen: Seen) {
+        let before = std::mem::replace(&mut self.seen, seen);
+        if before == seen || self.window.is_invalid() {
+            return;
+        }
+        if (before == Seen::Nothing) != (seen == Seen::Nothing) {
             unsafe {
-                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | if on { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | if seen == Seen::Nothing { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
                 let _ = SetWindowPos(self.window, HWND_TOPMOST, 0, 0, 0, 0, flags);
             }
+        }
+        self.cut();
+    }
+
+    /// Leaves as much of its window as should be there.
+    fn cut(&self) {
+        match self.seen {
+            Seen::Edge => taskbar::cut(self.window, &[Area { x: 0, y: 0, w: self.area.w, h: EDGE }]),
+            _ => taskbar::uncut(self.window),
         }
     }
 
@@ -351,7 +423,7 @@ impl Bar {
         self.draw(&mut gfx.frame(target, self.unit));
         let ok = surface.present(false);
         if self.is_away() && !self.shown.moving() {
-            self.conceal(true);
+            self.see(self.left);
         }
         ok
     }
@@ -382,11 +454,18 @@ impl Bar {
                 let on = Rect { l: cell.l, t: 2.0 * u, r: cell.r, b: h - 2.0 * u };
                 f.plain(on, 7.0 * u, alpha(ink, 0.20 * cell.glow.at), 0.0);
             }
+            if let Some((picture, on, colored)) = &cell.own {
+                let color = if *colored { WHITE } else { ink };
+                if !colored {
+                    self.shade(f, side, *on, picture);
+                }
+                f.sprite(*on, picture, &SpriteLook { color, ..Default::default() });
+            }
             for (i, (picture, x, strength)) in cell.art.iter().enumerate() {
                 let red = self.alarm && cell.part == Part::Battery && i + 1 == cell.art.len();
                 let y = h / 2.0 - picture.h / 2.0;
                 if *strength >= 1.0 {
-                    self.shade(f, side, (*x, y), picture);
+                    self.shade(f, side, Rect::new(x.round(), y.round(), picture.w, picture.h), picture);
                 }
                 let color = if red { [1.0, 0.33, 0.30, 1.0] } else { alpha(ink, *strength) };
                 f.text(*x, y, picture, color);
@@ -397,17 +476,91 @@ impl Bar {
 
     /// A soft shadow around text and symbols. With nothing behind them, it keeps
     /// them readable on any wallpaper. The brighter that is, the stronger.
-    fn shade(&self, f: &Frame, side: usize, at: (f32, f32), picture: &Picture) {
+    fn shade(&self, f: &Frame, side: usize, on: Rect, picture: &Picture) {
         let dark = 1.0 - self.ink[side].at.clamp(0.0, 1.0);
         let strong = (1.0 - 0.6 * self.frost) * if dark > 0.5 { 0.4 + 0.9 * self.light[side] } else { 0.5 } * (2.0 * dark - 1.0).abs();
         let v = if dark > 0.5 { 0.0 } else { 1.0 };
         for (far, strength) in [(1.0, 0.085), (2.1, 0.050), (3.4, 0.026)] {
             for i in 0..8 {
                 let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-                let (x, y) = (at.0.round() + cos * far * self.unit, at.1.round() + (sin * far + 0.5) * self.unit);
+                let by = (cos * far * self.unit, (sin * far + 0.5) * self.unit);
                 let look = SpriteLook { color: [v, v, v, strength * strong], ..Default::default() };
-                f.sprite(Rect::new(x, y, picture.w, picture.h), picture, &look);
+                f.sprite(on.moved(by.0, by.1), picture, &look);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::icons::Icon;
+
+    fn bar(gfx: &Gfx) -> Bar {
+        let mut bar = Bar::new(HWND::default());
+        assert!(bar.fit(gfx, 1.0, Area { x: 0, y: 0, w: 1280, h: 800 }, false));
+        bar
+    }
+
+    /// The first thing in the menu bar, and where the name of the app begins.
+    fn first(bar: &mut Bar, gfx: &Gfx, settings: &Settings) -> (Option<(f32, bool)>, f32) {
+        bar.set(gfx, &Status::default(), "An App", settings);
+        let logo = bar.cells.iter().find(|c| c.part == Part::Logo).map(|c| (c.r - c.l, c.own.is_some()));
+        (logo, bar.cells.iter().find(|c| c.part == Part::App).unwrap().l)
+    }
+
+    #[test]
+    fn the_first_icon_can_be_changed() {
+        let gfx = Gfx::new().unwrap();
+        let (mut bar, mut settings) = (bar(&gfx), Settings::default());
+        for (i, logo) in art::LOGOS.iter().enumerate() {
+            settings.set(Number::Logo, i as u32);
+            let (icon, next) = first(&mut bar, &gfx, &settings);
+            match (logo, icon) {
+                (Logo::None, None) => assert_eq!(next, 8.0),
+                (Logo::None, _) | (_, None) => panic!("{logo:?}: {icon:?}"),
+                (_, Some((wide, own))) => assert!(!own && (30.0..44.0).contains(&wide) && next == 8.0 + wide, "{logo:?}: {wide}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_of_the_user_fits_whatever_its_shape() {
+        let gfx = Gfx::new().unwrap();
+        let (mut bar, mut settings) = (bar(&gfx), Settings::default());
+        settings.set(Number::Logo, art::LOGOS.iter().position(|l| *l == Logo::Own).unwrap() as u32);
+        let shape = |w: usize, h: usize| Icon { size: 64, px: (0..64 * 64).flat_map(|i| [if i % 64 < w && i / 64 < h { 255 } else { 0 }; 4]).collect() };
+        for (w, h, wide) in [(64, 64, 17.0), (64, 32, 34.0), (64, 4, 66.0), (4, 64, 1.0625)] {
+            bar.own = Some(Own::new(&gfx, &shape(w, h)).unwrap());
+            let (icon, _) = first(&mut bar, &gfx, &settings);
+            let (now, own) = icon.unwrap();
+            assert!(own && (now - 18.0 - wide).abs() < 0.01, "{w} x {h}: {now}");
+        }
+        // It keeps its colours, unless the user wants it otherwise.
+        let colored = |bar: &Bar| bar.cells[0].own.as_ref().unwrap().2;
+        bar.own = Some(Own { plain: bar.own.as_ref().unwrap().picture.clone().into(), ..bar.own.clone().unwrap() });
+        first(&mut bar, &gfx, &settings);
+        assert!(colored(&bar));
+        settings.flip(Switch::LogoPlain);
+        first(&mut bar, &gfx, &settings);
+        assert!(!colored(&bar));
+    }
+
+    #[test]
+    fn away_it_leaves_a_line_at_the_edge_or_nothing() {
+        let gfx = Gfx::new().unwrap();
+        let mut bar = bar(&gfx);
+        for (edge, left) in [(true, Seen::Edge), (false, Seen::Nothing)] {
+            bar.set_away(true, edge);
+            assert!(bar.is_away() && bar.seen == Seen::Whole, "it slides away first");
+            (0..300).for_each(|_| bar.step(1.0 / 60.0));
+            bar.set_away(true, edge);
+            assert_eq!(bar.seen, left);
+            bar.set_away(false, edge);
+            assert!(!bar.is_away() && bar.seen == Seen::Whole);
+            (0..300).for_each(|_| bar.step(1.0 / 60.0));
+        }
+        bar.start_away();
+        assert!(bar.is_away() && bar.seen == Seen::Nothing);
     }
 }

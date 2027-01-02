@@ -109,6 +109,10 @@ pub struct StartMenu {
     /// Apps side by side, and whether there is room for recent files.
     columns: usize,
     recent: bool,
+    /// It opens at the left of the screen.
+    left: bool,
+    /// It begins with all apps.
+    whole: bool,
     texts: Texts,
     look: Look,
     photo: Option<(Strip, Backdrop)>,
@@ -162,6 +166,8 @@ impl StartMenu {
             area: Area::default(),
             columns: 6,
             recent: true,
+            left: false,
+            whole: false,
             texts: Texts::default(),
             look: Look::default(),
             photo: None,
@@ -204,9 +210,10 @@ impl StartMenu {
         }
     }
 
-    pub fn set_shape(&mut self, columns: usize, recent: bool) {
-        if (columns, recent) != (self.columns, self.recent) {
-            (self.columns, self.recent) = (columns, recent);
+    pub fn set_shape(&mut self, columns: usize, recent: bool, left: bool, whole: bool) {
+        self.whole = whole;
+        if (columns, recent, left) != (self.columns, self.recent, self.left) {
+            (self.columns, self.recent, self.left) = (columns, recent, left);
             self.settle();
         }
     }
@@ -218,7 +225,7 @@ impl StartMenu {
         let h = ((if self.recent { HIGH } else { LOW } * u).round() as i32).min(self.room.1 - self.room.0 - 2 * gap);
         let (w, h) = (w.min(self.monitor.w), h.max((HEAD + FOOT + 60.0) as i32));
         self.area = Area {
-            x: self.monitor.x + (self.monitor.w - w) / 2 - edge,
+            x: self.monitor.x + if self.left { (3 * gap).min((self.monitor.w - w) / 2) } else { (self.monitor.w - w) / 2 } - edge,
             y: self.room.1 - gap - h - edge,
             w: w + 2 * edge,
             h: h + 2 * edge,
@@ -285,6 +292,12 @@ impl StartMenu {
             }
         }
         self.pinned = pinned;
+        self.renew();
+    }
+
+    /// The icon of this app has changed.
+    pub fn forget_icon(&mut self, id: &crate::apps::AppId) {
+        self.entries.iter_mut().filter(|e| e.pin.id.owns(id)).for_each(|e| e.icon = None);
         self.renew();
     }
 
@@ -379,7 +392,7 @@ impl StartMenu {
     /// `show` first. Nothing, if it was still closing.
     pub fn open(&mut self) -> Option<Area> {
         self.query.clear();
-        self.all = false;
+        self.all = self.whole;
         self.turn.jump(1.0);
         self.look_up();
         (self.cursor, self.hot, self.pressed) = (None, None, None);

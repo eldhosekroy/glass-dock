@@ -1,7 +1,7 @@
 //! The part of the dock that looks after the clock on the desktop.
 
 use super::*;
-use crate::clock::Form;
+use crate::clock::{Form, Tone};
 
 impl Dock {
     /// Fits the clock to the screen and to the settings.
@@ -12,14 +12,23 @@ impl Dock {
             size: s.get(Number::ClockSize) as usize,
             date: s.is(Switch::ClockDate),
             locked: s.is(Switch::ClockLock),
+            bare: s.get(Number::ClockGlass) == 1,
+            weight: s.get(Number::ClockWeight) as usize,
+            colored: s.get(Number::ClockColor) == 1,
             place: (s.get(Number::ClockX), s.get(Number::ClockY)),
         };
-        let (m, bar) = (&self.metrics, self.bar.area());
-        let room = (bar.y + bar.h, m.monitor.y + m.monitor.h - m.reserved());
+        let m = &self.metrics;
+        let room = (self.top(), m.monitor.y + m.monitor.h - m.reserved());
         self.broken |= !self.face.fit(&self.gfx, m.unit, m.monitor, room, form);
         self.tell_time();
         self.lay_clock(); // the desktop may lie on top of everything right now
         self.dirty = true;
+    }
+
+    /// The glass and the colours that the user has chosen.
+    pub(super) fn tone(&self) -> Tone {
+        let s = &self.settings;
+        Tone { glass: s.get(Number::Glass), tint: s.get(Number::Tint), hue: s.get(Number::Hue), accent: self.accent() }
     }
 
     /// The same after a change in the settings, which may need another part of the
@@ -154,7 +163,7 @@ impl Dock {
     }
 
     pub fn draw_clock(&self, target: &Target) {
-        self.face.draw(&mut self.gfx.frame(target, self.face.scale()), self.settings.get(Number::Glass));
+        self.face.draw(&mut self.gfx.frame(target, self.face.scale()), &self.tone());
     }
 }
 

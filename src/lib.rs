@@ -14,6 +14,7 @@ pub mod motion;
 pub mod notes;
 pub mod pages;
 pub mod panel;
+pub mod pictures;
 pub mod prefs;
 pub mod registry;
 pub mod scene;
@@ -33,3 +34,9 @@ pub mod work;
 /// A debug build has its own names and settings, so it can be tried out beside
 /// the real dock.
 pub const TRIAL: bool = cfg!(debug_assertions);
+
+/// Where the dock keeps its files: notes about failures, and pictures the user chose.
+pub fn folder() -> std::path::PathBuf {
+    let name = if TRIAL { "GlassDockTrial" } else { "GlassDock" };
+    std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(name)
+}

@@ -34,15 +34,17 @@ Double-click `GlassDock.exe`. The Windows taskbar slides away, and the menu bar 
 
 | | |
 |---|---|
-| **Appearance** | Light or dark mode, accent colour, how clear or frosted the glass of the dock and the clock is, Mac-style icons |
-| **Dock** | Size, magnification, space between icons, when it hides, genie effect, hopping icons, window previews, Trash |
-| **Apps in the Dock** | Add, remove and sort apps. Type to search for one. |
-| **Menu Bar** | From fully clear to frosted, and what is shown in it: menus, sound, battery, percentage, Wi-Fi, search, Control Centre, arrow, day and date |
-| **Start Menu** | Windows key, how many pinned apps are side by side, recent files |
-| **Clock** | Switch the clock on the desktop on or off, its size, 12 or 24 hours, date, lock its place |
+| **Appearance** | Five ready-made styles, light or dark mode, accent colour, glass in any colour and how clear or frosted it is, Mac-style icons, calm or quick animations or none |
+| **Dock** | Size, magnification, space between icons, how round its corners are, distance from the edge, when it hides, the Start button, the marks below open apps, genie effect, hopping icons, names, window previews, what a click on the app in front does, Trash |
+| **Apps in the Dock** | Add, remove and sort apps, or give one another icon. Type to search for one. |
+| **Menu Bar** | The icon at the top left, whether the bar is always there, comes at the top edge or never, its size, from fully clear to frosted, and what is shown in it: menus, sound, battery, percentage, Wi-Fi, search, Control Centre, arrow, 12 or 24 hours, seconds, day and date |
+| **Start Menu** | Windows key, in the middle or at the left, how many pinned apps are side by side, open with all apps, recent files |
+| **Clock** | Switch the clock on the desktop on or off, its size, 12 or 24 hours, date, on glass or only text, thin to bold digits, its colour, lock its place |
 | **General** | Start with Windows, replace the taskbar, show on every screen, list Glass Dock with your apps, reset, quit |
 
 It also works without a mouse: the arrow keys change the page, Tab and Enter choose, Left and Right move a slider, and Ctrl + W closes the window.
+
+**Make it yours.** Under **Appearance**, one click on *Original*, *Clear*, *Frosted*, *Compact* or *Colourful* changes the whole look, and you can go on from there. The last dot next to *Accent colour* and *Glass colour* is for a colour of your own. Under **Menu Bar**, the icon at the top left can be the dock, the Windows logo, one of twelve symbols, nothing, or with **+** any picture you have: PNG, JPG, ICO and other usual formats, or the icon of a program. The Start button and every app in the dock can have a picture of their own too. The dock keeps small copies in `%LOCALAPPDATA%\GlassDock\pictures`, so you can move or delete the originals, and they never leave your PC.
 
 **The dock**
 
@@ -84,7 +86,7 @@ Arrow keys, Tab and Enter work as well. Escape, the Windows key or a click besid
 
 **The clock** lies on the wallpaper, behind all windows. Press **Windows + D** to see it at any time. Drag it wherever you like. Right-click it to lock its place, to hide it, or for its settings, where you can switch it on again. When the minute changes, only the digits that differ rise into place.
 
-**The dock hides by itself** when a window fills the screen or is snapped to a side. Move the cursor to the lower edge to bring it back. The menu bar stays, and only makes room for full-screen videos and presentations. There, keep the cursor at the upper or lower edge for half a second. With *Hide the dock* in the settings you can also choose *Never* or *Always*.
+**The dock hides by itself** when a window fills the screen or is snapped to a side. Move the cursor to the lower edge to bring it back. The menu bar stays, and only makes room for full-screen videos and presentations. There, keep the cursor at the upper or lower edge for half a second. With *Hide the dock* in the settings you can also choose *Never* or *Always*. With *Show the menu bar*, the bar can hide as well until the cursor is at the top edge, or stay away for good; your windows then get its space.
 
 **With several screens**, each one gets its own dock, menu bar and Start menu, in the size that suits its scaling. They hide on their own, so a film can fill one screen while you work on the other, and a change on one shows on all of them. The Windows key opens the Start menu on the screen with the cursor. Plug a screen in or out at any time; the docks follow within a second. To keep only the main screen, turn off *Show on every screen* under **General**.
 
@@ -128,15 +130,17 @@ It draws only while something moves. In between it sleeps, and Windows wakes it 
 - The dock reads notifications only while the panel is open, and never stores them.
 - *Recommended* is Windows' own list of recent files, without programs, files in the network and files that are gone. Turn it off under **Start Menu**; if it is off in Windows, it is empty here too.
 - The soft shadow around the clock also catches clicks.
+- While the menu bar is set to hide, a line of two pixels at the top edge belongs to it. A click exactly there does not reach the window below.
+- Without the menu bar, you reach the settings by right-clicking an empty part of the dock, and Windows' own panel for Wi-Fi and sound with Windows + A.
 - The clock, the settings and the small arrow for the icons of background apps are on the main screen only. A window pours into the dock if it is on the same screen; otherwise it is just minimised.
-- Several screens, and starting again after a crash, are newer than the version 0.7.0 that you can download now. They come with the next version; until then you can [build it yourself](#build-it).
+- Several screens, starting again after a crash, and many of the settings, such as the styles and your own pictures, are newer than the version 0.7.0 that you can download now. They come with the next version; until then you can [build it yourself](#build-it).
 - Several screens were tested by letting the app treat one screen as two to five, with different scaling, not yet on a PC with more than one screen.
 - On Windows 10, the symbols are the ones of Windows 10, and the button for Windows' own panel opens the action center. To notice a tap on the Windows key, the dock looks at key presses there; it only tells that tap from everything else, and stores and sends nothing. While an app that runs as administrator is in front, Windows keeps the keys to itself, so the Windows key opens Windows' own Start menu.
 - Windows 10 support is new. It was tested in a Windows 10 mode on a Windows 11 PC, not yet on a real Windows 10 PC.
 - Badges and flashing icons, such as a count of unread messages, are not shown.
 - It never goes online itself. Settings are kept in the registry under `HKEY_CURRENT_USER\Software\GlassDock`.
 
-**Remove it:** open the app, and under **General** turn off **Start with Windows** and **List Glass Dock with your apps**. Then press **Quit** there and delete the file.
+**Remove it:** open the app, and under **General** turn off **Start with Windows** and **List Glass Dock with your apps**. Then press **Quit** there and delete the file, and the folder `%LOCALAPPDATA%\GlassDock` if there is one.
 
 ## Build it
 
@@ -154,7 +158,7 @@ To see the dock on any picture without starting it:
 cargo run --release --example preview -- out.png "file&notes" C:\path\to\picture.jpg
 ```
 
-Add `--ten` at the end to see it as on Windows 10. Other scenes are `app-look`, `clock`, `start`, `search`, `control` and more; `examples/preview.rs` lists them all.
+Add `--ten` at the end to see it as on Windows 10. Other scenes are `app-look`, `clock`, `start`, `search`, `control` and more; `examples/preview.rs` lists them all. To try settings, add them as they are stored: `"rest@Style=4@BarIcon=1"`.
 
 A build without `--release` is a trial copy: it has its own settings and leaves the taskbar alone, so it can run next to the real dock. Set the environment variable `GLASSDOCK_TEN` to `1`, and a trial copy behaves as on Windows 10.
 
@@ -176,10 +180,11 @@ A trial copy can also pretend to have several screens, or fail on purpose: send 
 | `src/prefs.rs` | The pages of the settings window: add a line here to add a setting |
 | `src/app.rs` | The settings window itself: its frame, scrolling, mouse and keys |
 | `src/dock/app.rs` | What happens when a setting changes |
-| `src/settings.rs` | All settings, with their usual values and limits |
+| `src/settings.rs` | All settings, with their usual values and limits, and the ready-made styles |
 | `src/dock/all.rs`, `src/screens.rs` | A dock for every screen: finding the screens, and keeping their docks in step |
 | `src/dock/top.rs` | What happens when you use the menu bar, the search and the Start menu |
-| `src/art.rs` | The first icon, the Trash and the symbols the app draws itself |
+| `src/art.rs` | The Start button, the icons for the menu bar, the Trash and the symbols the app draws itself |
+| `src/pictures.rs` | Pictures of your own: choosing, reading and keeping them |
 | `src/pages.rs` | What is on the panels: menus, previews, Control Centre, Wi-Fi, calendar and notifications |
 | `src/ui.rs` | Colours, switches and sliders of the panels and the settings |
 | `src/panel.rs` | The window that shows a panel, and how it opens and closes |

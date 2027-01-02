@@ -35,6 +35,8 @@ pub struct AppWindow {
     surface: Option<Surface>,
     unit: f32,
     monitor: Area,
+    /// The highest place for it.
+    top: i32,
     area: Area,
     open: bool,
     pub state: State,
@@ -68,6 +70,7 @@ impl AppWindow {
             surface: None,
             unit: 1.0,
             monitor: Area::default(),
+            top: 0,
             area: Area::default(),
             open: false,
             state: State::default(),
@@ -116,6 +119,7 @@ impl AppWindow {
     /// Fits it to the screen, in the middle between `top` and `bottom` if it does
     /// not have a place yet.
     pub fn fit(&mut self, unit: f32, monitor: Area, (top, bottom): (i32, i32)) {
+        self.top = top;
         if (unit, monitor) == (self.unit, self.monitor) && self.area.w > 0 {
             return;
         }
@@ -173,7 +177,7 @@ impl AppWindow {
     pub fn turn_to(&mut self, section: Section) {
         if self.state.section != section {
             self.state.section = section;
-            self.state.sure = false;
+            (self.state.sure, self.state.bad) = (false, None);
             self.scroll.jump(0.0);
             self.turn.jump(0.0);
             self.turn.to = 1.0;
@@ -222,7 +226,7 @@ impl AppWindow {
             // It stays below the menu bar and never leaves the screen completely.
             let (m, keep) = (self.monitor, (90.0 * self.unit) as i32);
             self.area.x = (x - dx).clamp(m.x + keep - self.area.w, m.x + m.w - keep);
-            self.area.y = (y - dy).clamp(m.y + (crate::bar::HEIGHT * self.unit) as i32, m.y + m.h - keep / 2);
+            self.area.y = (y - dy).clamp(self.top, m.y + m.h - keep / 2);
             unsafe {
                 let _ = SetWindowPos(self.window, None, self.area.x, self.area.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
@@ -365,7 +369,7 @@ impl AppWindow {
         self.turn.step(dt, 0.004);
         self.drawn = true;
         let u = self.unit;
-        let look = Look { dark: facts.dark, accent: facts.settings.get(Number::Accent) as usize };
+        let look = Look::of(facts.dark, &facts.settings);
         let view = self.view();
         let kit = Kit::new(gfx, u, look, &mut self.texts);
         if let Ok(page) = prefs::side(kit, &mut self.motions, &self.state, self.icon.as_ref(), self.area.h as f32) {
@@ -417,7 +421,7 @@ impl AppWindow {
         let back = self.back.as_ref();
         let u = self.unit;
         let (a, m, dark) = (self.area, self.monitor, facts.dark);
-        let theme = Theme::new(Look { dark, accent: facts.settings.get(Number::Accent) as usize });
+        let theme = Theme::new(Look::of(dark, &facts.settings));
         let whole = Rect::new(0.0, 0.0, a.w as f32, a.h as f32);
         // The wallpaper stays in its place on the screen when the window moves.
         let desk = Rect::new((m.x - a.x) as f32, (m.y - a.y) as f32, m.w as f32, m.h as f32);

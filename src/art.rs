@@ -51,13 +51,89 @@ pub fn blank(gfx: &Gfx) -> Result<Picture> {
     gfx.paint(S as u32, S as u32, true, |d| unsafe { tile(d, [[0.62, 0.65, 0.70, 1.0], [0.42, 0.45, 0.50, 1.0]]) })
 }
 
-/// Four panes of light on a blue tile, for the Start menu.
-pub fn start(gfx: &Gfx) -> Result<Picture> {
+/// What can be at the left end of the menu bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Logo {
+    /// The dock in small.
+    Dock,
+    /// The four panes of Windows.
+    Windows,
+    /// A picture the user has chosen.
+    Own,
+    /// Nothing at all.
+    None,
+    /// A letter of Windows' font of symbols.
+    Symbol(&'static str),
+}
+
+/// All of them. The settings store the place in this list, so new ones go to its end.
+pub const LOGOS: [Logo; 16] = [
+    Logo::Dock,
+    Logo::Windows,
+    Logo::Own,
+    Logo::None,
+    Logo::Symbol("\u{E735}"), // a star
+    Logo::Symbol("\u{EB52}"), // a heart
+    Logo::Symbol("\u{EA8A}"), // a house
+    Logo::Symbol("\u{E945}"), // a flash
+    Logo::Symbol("\u{E706}"), // the sun
+    Logo::Symbol("\u{E708}"), // the moon
+    Logo::Symbol("\u{E753}"), // a cloud
+    Logo::Symbol("\u{E774}"), // the world
+    Logo::Symbol("\u{E7FC}"), // a game controller
+    Logo::Symbol("\u{E76E}"), // a smile
+    Logo::Symbol("\u{EC4F}"), // music
+    Logo::Symbol("\u{E756}"), // a command line
+];
+
+/// What the Start button can show.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Start {
+    /// Four panes of light.
+    Panes,
+    Windows,
+    Own,
+    /// Nine dots, for all the apps.
+    Dots,
+    Dock,
+}
+
+/// All of them, stored like `LOGOS`.
+pub const STARTS: [Start; 5] = [Start::Panes, Start::Windows, Start::Own, Start::Dots, Start::Dock];
+
+/// The blue of the Start button, above and below.
+pub const BLUE: [Color; 2] = [[0.23, 0.60, 1.0, 1.0], [0.06, 0.33, 0.93, 1.0]];
+
+/// The same for any colour: a little brighter above, and darker below.
+pub fn shaded(c: Color) -> [Color; 2] {
+    [c.map(|v| v + (1.0 - v) * 0.16), [c[0] * 0.80, c[1] * 0.80, c[2] * 0.80, 1.0]]
+}
+
+/// The Start button: light on a tile.
+pub fn start(gfx: &Gfx, which: Start, colors: [Color; 2]) -> Result<Picture> {
     gfx.paint(S as u32, S as u32, true, |d| unsafe {
-        tile(d, [[0.23, 0.60, 1.0, 1.0], [0.06, 0.33, 0.93, 1.0]])?;
-        for (i, light) in [1.0, 0.86, 0.86, 0.72].into_iter().enumerate() {
-            let (x, y) = ((i % 2) as f32, (i / 2) as f32);
-            d.FillRoundedRectangle(&round(66.0 + x * 66.0, 66.0 + y * 66.0, 58.0, 58.0, 14.0), &plain(d, [1.0, 1.0, 1.0, light])?);
+        tile(d, colors)?;
+        let white = |light: f32| plain(d, [1.0, 1.0, 1.0, light]);
+        match which {
+            Start::Windows => {
+                for i in 0..4 {
+                    let (x, y) = ((i % 2) as f32, (i / 2) as f32);
+                    d.FillRoundedRectangle(&round(62.0 + x * 69.0, 62.0 + y * 69.0, 63.0, 63.0, 5.0), &white(1.0)?);
+                }
+            }
+            Start::Dots => {
+                for i in 0..9 {
+                    let (x, y) = ((i % 3) as f32 - 1.0, (i / 3) as f32 - 1.0);
+                    d.FillEllipse(&oval(S / 2.0 + x * 52.0, S / 2.0 + y * 52.0, 17.0, 17.0), &white(1.0)?);
+                }
+            }
+            Start::Dock => small_dock(d, (52.0, 72.0), (152.0, 112.0))?,
+            Start::Panes | Start::Own => {
+                for (i, light) in [1.0, 0.86, 0.86, 0.72].into_iter().enumerate() {
+                    let (x, y) = ((i % 2) as f32, (i / 2) as f32);
+                    d.FillRoundedRectangle(&round(66.0 + x * 66.0, 66.0 + y * 66.0, 58.0, 58.0, 14.0), &white(light)?);
+                }
+            }
         }
         Ok(())
     })
@@ -122,16 +198,33 @@ pub fn trash(gfx: &Gfx, full: bool) -> Result<Picture> {
 /// The dock in small: three icons, the middle one larger. White, `h` pixels high.
 pub fn logo(gfx: &Gfx, h: f32) -> Result<Picture> {
     let w = (h * 1.36).round();
-    gfx.paint(w as u32, h as u32, false, |d| unsafe {
+    gfx.paint(w as u32, h as u32, false, |d| unsafe { small_dock(d, (0.0, 0.0), (w, h)) })
+}
+
+unsafe fn small_dock(d: &ID2D1DeviceContext, (l, t): (f32, f32), (w, h): (f32, f32)) -> Result<()> {
+    let white = plain(d, WHITE)?;
+    let (small, big, gap) = (h * 0.34, h * 0.56, h * 0.07);
+    let foot = t + h * 0.72;
+    let x = l + (w - 2.0 * small - big - 2.0 * gap) / 2.0;
+    let put = |x: f32, s: f32| d.FillRoundedRectangle(&round(x, foot - s, s, s, s * 0.28), &white);
+    put(x, small);
+    put(x + small + gap, big);
+    put(x + small + big + 2.0 * gap, small);
+    d.FillRoundedRectangle(&round(l, t + h * 0.82, w, (h * 0.10).max(1.0), h * 0.05), &white);
+    Ok(())
+}
+
+/// The four panes of Windows. White, `h` pixels high.
+pub fn windows(gfx: &Gfx, h: f32) -> Result<Picture> {
+    let gap = (h * 0.07).round().max(1.0);
+    let one = ((h - gap) / 2.0).floor();
+    let side = 2.0 * one + gap; // whole pixels, so that all edges are sharp
+    gfx.paint(side as u32, side as u32, false, |d| unsafe {
         let white = plain(d, WHITE)?;
-        let (small, big, gap) = (h * 0.34, h * 0.56, h * 0.07);
-        let foot = h * 0.72;
-        let x = (w - 2.0 * small - big - 2.0 * gap) / 2.0;
-        let put = |x: f32, s: f32| d.FillRoundedRectangle(&round(x, foot - s, s, s, s * 0.28), &white);
-        put(x, small);
-        put(x + small + gap, big);
-        put(x + small + big + 2.0 * gap, small);
-        d.FillRoundedRectangle(&round(0.0, h * 0.82, w, (h * 0.10).max(1.0), h * 0.05), &white);
+        for i in 0..4 {
+            let (x, y) = ((i % 2) as f32, (i / 2) as f32);
+            d.FillRoundedRectangle(&round(x * (one + gap), y * (one + gap), one, one, h * 0.03), &white);
+        }
         Ok(())
     })
 }

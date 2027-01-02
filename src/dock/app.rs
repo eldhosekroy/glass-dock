@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::app::Wish;
-use crate::prefs::{Facts, Section};
+use crate::prefs::{Facts, Section, Shown};
 
 /// The dock stays this long after a change, even if it hides otherwise.
 const LOOK: u32 = 1800;
@@ -32,8 +32,8 @@ impl Dock {
     }
 
     pub(super) fn fit_app(&mut self) {
-        let (m, bar) = (&self.metrics, self.bar.area());
-        self.app.fit(m.unit, m.monitor, (bar.y + bar.h, m.monitor.y + m.monitor.h - m.reserved()));
+        let m = &self.metrics;
+        self.app.fit(m.unit, m.monitor, (self.top(), m.monitor.y + m.monitor.h - m.reserved()));
     }
 
     fn close_app(&mut self) {
@@ -63,14 +63,19 @@ impl Dock {
         let (mut pins, mut others) = (Vec::new(), Vec::new());
         if self.app.state.section == Section::Apps {
             let kept: Vec<(&Item, &App)> = self.items.iter().filter(|i| i.pinned()).filter_map(|i| Some((i, i.app()?))).collect();
-            pins = kept.iter().map(|(i, a)| (i.number, a.name.clone(), i.icon.clone())).collect();
+            pins = kept.iter().map(|(i, a)| Shown {
+                number: i.number,
+                name: a.name.clone(),
+                icon: i.icon.clone(),
+                own: self.own_apps.contains(&pictures::of_app(&a.id)),
+            }).collect();
             others = self.start.find(&self.app.state.query).into_iter().filter_map(|i| {
                 let entry = &self.start.entries[i];
                 let new = !kept.iter().any(|(_, a)| entry.pin.id.owns(&a.id));
-                new.then(|| (i as u32, entry.pin.name.clone(), entry.icon.clone()))
+                new.then(|| Shown { number: i as u32, name: entry.pin.name.clone(), icon: entry.icon.clone(), own: false })
             }).collect();
         }
-        Facts { settings: self.settings.values(), dark: self.dark, startup: self.startup, battery: self.status.battery.is_some(), screens: self.many, pins, others }
+        Facts { settings: self.settings.values(), dark: self.dark, startup: self.startup, battery: self.status.battery.is_some(), screens: self.many, pins, others, own: [self.bar.own.clone(), self.own_start.clone()] }
     }
 
     pub(super) fn on_app(&mut self, event: Event) {
@@ -120,6 +125,7 @@ impl Dock {
             }
             Some(Wish::Do(action)) => {
                 let sure = std::mem::take(&mut self.app.state.sure);
+                self.app.state.bad = None;
                 if action == Action::Reset && !sure {
                     self.app.state.sure = true;
                 } else {
@@ -162,7 +168,7 @@ impl Dock {
         }
         self.settings.set(which, value);
         match which {
-            Number::Icon | Number::Magnify | Number::Gap => {
+            Number::Icon | Number::Magnify | Number::Gap | Number::Corners | Number::Lift => {
                 self.show_dock();
                 self.unfit = true;
                 if which == Number::Magnify {
@@ -172,38 +178,159 @@ impl Dock {
                     self.wave_on.to = 1.0;
                 }
             }
-            Number::Glass => {
+            Number::Glass | Number::Tint => {
                 self.face.touch();
                 self.show_dock();
             }
-            Number::Bar => self.update_bar(),
+            Number::Accent | Number::Hue => self.color(),
+            Number::Mark => self.show_dock(),
+            Number::StartIcon => {
+                self.draw_start_button();
+                self.show_dock();
+            }
+            Number::BarSize => self.unfit = true,
+            Number::Bar | Number::Logo => self.update_bar(),
+            Number::BarShow => {
+                self.show_menu_bar(); // so that one sees it go
+                self.arrange();
+            }
+            Number::BarTime => self.show_time(),
             Number::Hide => {
                 self.arrange();
                 self.away = false;
                 self.aim();
                 self.show_dock();
             }
-            Number::Columns => self.shape_start(),
-            Number::Accent | Number::ClockX | Number::ClockY => {}
+            Number::Columns | Number::StartPlace => self.shape_start(),
+            Number::ClockX | Number::ClockY | Number::Speed => {}
             Number::ClockSize => self.change_clock(),
-            Number::ClockTime => self.fit_clock(),
+            Number::ClockTime | Number::ClockGlass | Number::ClockWeight | Number::ClockColor => self.fit_clock(),
         }
         self.app.touch();
     }
 
     /// The value stays, so it is put in order and written down.
     pub(super) fn changed(&mut self, which: Number) {
-        if matches!(which, Number::Icon | Number::Magnify | Number::Gap) {
+        if matches!(which, Number::Icon | Number::Magnify | Number::Gap | Number::Corners | Number::Lift) {
             self.wave_on.to = 0.0;
             self.arrange();
             self.show_dock();
+        } else if which == Number::BarSize {
+            self.arrange();
         }
         self.save();
         self.app.touch();
     }
 
     pub(super) fn shape_start(&mut self) {
-        self.start.set_shape(self.settings.get(Number::Columns) as usize, self.settings.is(Switch::Recent));
+        self.start.set_shape(self.settings.get(Number::Columns) as usize, self.settings.is(Switch::Recent), self.settings.get(Number::StartPlace) == 1, self.settings.is(Switch::StartAll));
+    }
+
+    /// Everything that is drawn in the accent colour or in the user's own.
+    fn color(&mut self) {
+        if self.settings.is(Switch::StartColor) {
+            self.draw_start_button();
+        }
+        self.face.touch();
+        if self.settings.is(Switch::StartColor) || self.settings.is(Switch::MarkColor) || self.settings.get(Number::Tint) as usize > ACCENTS.len() {
+            self.show_dock();
+        }
+    }
+
+    pub(super) fn draw_start_button(&mut self) {
+        self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Start)).for_each(|i| i.icon = None);
+        self.make_pictures();
+        self.dirty = true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Pictures of the user's own.
+
+    /// Loads the copy of their picture for the menu bar or the Start button.
+    pub(super) fn fetch_own(&self, place: Place) {
+        let Some(post) = self.post.clone().filter(|_| !self.side) else { return };
+        let tiles = place == Place::Start && self.settings.is(Switch::Tiles);
+        beside(move || {
+            let icon = pictures::read(&pictures::file(place)).ok();
+            post.send(Event::Own(place, if tiles { icon.map(|i| icons::tile(&i)) } else { icon }));
+        });
+    }
+
+    pub(super) fn set_own(&mut self, place: Place, icon: Option<&Icon>) {
+        let own = icon.and_then(|i| Own::new(&self.gfx, i).ok());
+        if place == Place::Start {
+            self.own_start = own;
+            self.draw_start_button();
+        } else {
+            self.bar.own = own;
+            self.update_bar();
+        }
+        self.owns += 1;
+        self.app.touch();
+    }
+
+    /// As if the user had chosen this picture, for previews.
+    pub fn pretend_picture(&mut self, place: Place, icon: &Icon) {
+        self.set_own(place, Some(icon));
+    }
+
+    /// Where the copy of their picture for this place belongs.
+    fn picture_file(&mut self, place: Place) -> Option<PathBuf> {
+        match place {
+            Place::App(number) => self.item(number)?.app().map(|a| pictures::of_app(&a.id)),
+            _ => Some(pictures::file(place)),
+        }
+    }
+
+    /// Lets the user choose a picture, and keeps a copy of it.
+    pub(super) fn ask_for_picture(&mut self, place: Place) {
+        let (Some(post), Some(to)) = (self.post.clone(), self.picture_file(place)) else { return };
+        let owner = self.app.handle();
+        beside(move || {
+            let Some(path) = pictures::choose(owner) else { return };
+            let kept = pictures::read(&path).and_then(|i| pictures::keep(&i, &to)).is_ok();
+            post.send(Event::Picked(place, kept));
+        });
+    }
+
+    pub(super) fn take_picture(&mut self, place: Place, good: bool) {
+        self.app.state.bad = (!good).then_some(place);
+        self.app.touch();
+        if !good {
+            return;
+        }
+        let (which, value) = match place {
+            Place::Bar => (Number::Logo, art::LOGOS.iter().position(|l| *l == art::Logo::Own)),
+            Place::Start => (Number::StartIcon, art::STARTS.iter().position(|s| *s == art::Start::Own)),
+            Place::App(number) => return self.renew_app(number),
+        };
+        self.fetch_own(place);
+        self.change(which, value.unwrap_or(0) as u32);
+        self.changed(which);
+    }
+
+    /// Goes back to how it was without their picture.
+    pub(super) fn drop_picture(&mut self, place: Place) {
+        let Some(file) = self.picture_file(place) else { return };
+        pictures::forget(&file);
+        let which = match place {
+            Place::Bar => Number::Logo,
+            Place::Start => Number::StartIcon,
+            Place::App(number) => return self.renew_app(number),
+        };
+        self.set_own(place, None);
+        self.change(which, 0);
+        self.changed(which);
+    }
+
+    /// The picture of this app has changed.
+    fn renew_app(&mut self, number: u32) {
+        self.own_apps = pictures::all_apps();
+        let Some((id, window)) = self.item(number).and_then(|i| i.app()).map(|a| (a.id.clone(), a.windows.first().copied())) else { return };
+        self.fetch(number, window);
+        self.start.forget_icon(&id);
+        self.load_app_icons();
+        self.show_dock();
     }
 
     pub(super) fn flip(&mut self, what: Switch) {
@@ -227,7 +354,14 @@ impl Dock {
             }
             Switch::Clock | Switch::ClockDate => self.change_clock(),
             Switch::ClockLock => self.fit_clock(),
-            Switch::Genie | Switch::Hop | Switch::Previews => {}
+            Switch::Genie | Switch::Hop | Switch::Previews | Switch::Names | Switch::ClickAway => {}
+            Switch::MarkColor => self.show_dock(),
+            Switch::StartColor => {
+                self.draw_start_button();
+                self.show_dock();
+            }
+            Switch::StartAll => self.shape_start(),
+            Switch::Seconds => self.tick(TIMER_CLOCK),
             Switch::Screens => self.news.push(News::Screens),
             _ => self.update_bar(),
         }
@@ -250,6 +384,17 @@ impl Dock {
         }
         self.start.forget_icons();
         self.load_app_icons();
+        self.fetch_own(Place::Start);
+        self.show_dock();
+    }
+
+    /// Makes everything look like one of `settings::STYLES`.
+    pub(super) fn dress(&mut self, style: usize) {
+        self.settings.dress(style);
+        self.save();
+        self.arrange();
+        self.update_bar();
+        self.face.touch();
         self.show_dock();
     }
 
@@ -265,11 +410,12 @@ impl Dock {
             self.list_itself();
         }
         self.show_trash();
-        self.make_pictures();
+        self.draw_start_button();
         self.shape_start();
         self.fetch_files();
         self.arrange();
         self.change_clock();
+        self.tick(TIMER_CLOCK);
         self.update_bar();
         self.show_dock();
     }

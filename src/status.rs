@@ -37,10 +37,11 @@ pub struct Battery {
 
 // ---------------------------------------------------------------------------
 
-/// Day of the week, date and time, the way the user has set them in Windows.
-pub fn clock() -> [String; 3] {
+/// Day of the week, date and time, in the language of the user. `hours` is as for
+/// `desk_clock`.
+pub fn clock(hours: u32, seconds: bool) -> [String; 3] {
     let now = unsafe { GetLocalTime() };
-    [date_text(&now, "ddd"), date_text(&now, "d MMM"), time_text(&now)]
+    [date_text(&now, "ddd"), date_text(&now, "d MMM"), time_text(&now, hours, seconds)]
 }
 
 /// Time and date for the clock on the desktop. `hours` is 0 for what is set in
@@ -93,10 +94,18 @@ pub fn first_weekday() -> usize {
     if n < 2 { 0 } else { (buf[0].saturating_sub(48) as usize).min(6) }
 }
 
-fn time_text(now: &SYSTEMTIME) -> String {
+fn time_text(now: &SYSTEMTIME, hours: u32, seconds: bool) -> String {
+    let format = match (hours, seconds) {
+        (0, _) => None, // the way the user has set it in Windows
+        (1, false) => Some("h:mm tt"),
+        (1, true) => Some("h:mm:ss tt"),
+        (_, false) => Some("HH:mm"),
+        (_, true) => Some("HH:mm:ss"),
+    }.map(HSTRING::from);
+    let flags = if seconds || format.is_some() { Default::default() } else { TIME_NOSECONDS };
     let mut buf = [0u16; 64];
-    let n = unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(now), PCWSTR::null(), Some(&mut buf)) };
-    String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)])
+    let n = unsafe { GetTimeFormatEx(PCWSTR::null(), flags, Some(now), format.as_ref().map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr())), Some(&mut buf)) };
+    String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)]).trim().to_string()
 }
 
 fn date_text(now: &SYSTEMTIME, format: &str) -> String {
@@ -111,6 +120,11 @@ fn date_text(now: &SYSTEMTIME, format: &str) -> String {
 pub fn until_next_minute() -> u32 {
     let now = unsafe { GetLocalTime() };
     60_000 - (now.wSecond as u32 * 1000 + now.wMilliseconds as u32).min(59_990)
+}
+
+/// The same for one that shows seconds.
+pub fn until_next_second() -> u32 {
+    1000 - (unsafe { GetLocalTime() }.wMilliseconds as u32).min(990)
 }
 
 // ---------------------------------------------------------------------------
@@ -302,7 +316,16 @@ mod tests {
     fn the_clock_is_never_late() {
         let wait = until_next_minute();
         assert!((1..=60_000).contains(&wait));
-        let [_, date, time] = clock();
+        assert!((1..=1000).contains(&until_next_second()));
+        let [_, date, time] = clock(0, false);
         assert!(time.contains(|c: char| c.is_ascii_digit()) && !date.is_empty());
+    }
+
+    #[test]
+    fn the_time_is_written_as_the_user_wants_it() {
+        let at = SYSTEMTIME { wHour: 21, wMinute: 5, wSecond: 7, ..Default::default() };
+        assert_eq!((time_text(&at, 2, false).as_str(), time_text(&at, 2, true).as_str()), ("21:05", "21:05:07"));
+        assert!(time_text(&at, 1, false).starts_with("9:05") && time_text(&at, 1, true).starts_with("9:05:07"));
+        assert!(time_text(&at, 0, true).contains("07") && !time_text(&at, 0, false).contains("07"));
     }
 }

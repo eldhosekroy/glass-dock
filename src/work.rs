@@ -4,6 +4,7 @@
 use crate::apps::Pin;
 use crate::icons::Icon;
 use crate::notes::Note;
+use crate::pictures::Place;
 use crate::prefs::Section;
 use crate::status::{Net, Volume};
 use crate::system::{Media, Networks, Radios};
@@ -106,6 +107,10 @@ pub enum Event {
     User(String, Option<Icon>),
     /// The icon of this program.
     Badge(Icon),
+    /// The user's own picture for this place, if there is one.
+    Own(Place, Option<Icon>),
+    /// They have chosen a new one. `false` if it could not be read.
+    Picked(Place, bool),
     /// Something in the Trash changed.
     TrashChanged,
     /// Whether something is in it.

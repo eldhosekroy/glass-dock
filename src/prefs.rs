@@ -1,9 +1,11 @@
 //! The pages of the settings window. They are put together anew for every image
 //! that is drawn, so everything on them can glide to where it belongs.
 
+use crate::art::{Logo, Start, BLUE, LOGOS, STARTS};
 use crate::gfx::*;
 use crate::motion::*;
-use crate::settings::{Number, Settings, Switch};
+use crate::pictures::{Own, Place};
+use crate::settings::{Number, Settings, Switch, STYLES};
 use crate::ui::*;
 use windows::core::Result;
 
@@ -54,8 +56,14 @@ impl Section {
     }
 }
 
-/// An app on the page "Apps in the Dock": its number, its name and its icon.
-pub type Shown = (u32, String, Option<Picture>);
+/// An app on the page "Apps in the Dock".
+pub struct Shown {
+    pub number: u32,
+    pub name: String,
+    pub icon: Option<Picture>,
+    /// It has a picture that the user chose.
+    pub own: bool,
+}
 
 /// What the pages show.
 pub struct Facts {
@@ -70,6 +78,8 @@ pub struct Facts {
     pub pins: Vec<Shown>,
     /// The others that match the search, by their numbers in the Start menu.
     pub others: Vec<Shown>,
+    /// The user's own pictures for the menu bar and the Start button.
+    pub own: [Option<Own>; 2],
 }
 
 /// What the window itself remembers, and what the pages depend on.
@@ -80,6 +90,8 @@ pub struct State {
     pub query: String,
     /// The user is asked whether everything should really be reset.
     pub sure: bool,
+    /// The file chosen for this place could not be read.
+    pub bad: Option<Place>,
     /// The window has the keyboard.
     pub active: bool,
 }
@@ -186,6 +198,9 @@ enum Control {
     Slider(Number, [&'static str; 2]),
     Choice(Number, &'static [&'static str]),
     Button(&'static str, Action, bool),
+    Buttons([(&'static str, Action); 2]),
+    /// All hues, for the user's own colour.
+    Hues,
     Text(&'static str),
 }
 
@@ -218,9 +233,9 @@ pub fn main(k: Kit, m: &mut Motions, state: &State, facts: &Facts, (l, r): (f32,
     let mut p = Maker { k, m, facts, l, w: r - l, y: 2.0, seen };
     match state.section {
         Section::Look => p.look()?,
-        Section::Dock => p.dock()?,
+        Section::Dock => p.dock(state)?,
         Section::Apps => p.apps(state)?,
-        Section::Bar => p.bar()?,
+        Section::Bar => p.bar(state)?,
         Section::Start => p.start()?,
         Section::Clock => p.clock()?,
         Section::General => p.general(state)?,
@@ -235,31 +250,56 @@ impl Maker<'_, '_> {
     }
 
     fn look(&mut self) -> Result<()> {
+        self.styles()?;
         self.modes()?;
-        self.accents()?;
+        self.colors("Accent colour", Number::Accent)?;
+        self.colors("Glass colour", Number::Tint)?;
+        let s = &self.facts.settings;
+        if s.get(Number::Accent) as usize == ACCENTS.len() || s.get(Number::Tint) as usize > ACCENTS.len() {
+            self.card(&[line("Your own colour", "Move it to the colour you like.", Control::Hues)])?;
+        }
         let icons = self.flip("Mac-style icons", "Puts every icon on the same rounded tile.", Switch::Tiles);
         let glass = line("Glass", "Of the dock and the clock", Control::Slider(Number::Glass, ["Clear", "Frosted"]));
-        self.card(&[glass, icons])
+        self.card(&[glass, icons])?;
+        self.card(&[line("Animations", "", Control::Choice(Number::Speed, &["Calm", "Normal", "Quick", "Off"]))])
     }
 
-    fn dock(&mut self) -> Result<()> {
+    fn dock(&mut self, state: &State) -> Result<()> {
         self.card(&[
             line("Size", "", Control::Slider(Number::Icon, ["Small", "Large"])),
             line("Magnification", "", Control::Slider(Number::Magnify, ["Off", "Large"])),
             line("Space between icons", "", Control::Slider(Number::Gap, ["Tight", "Wide"])),
+            line("Corners", "", Control::Slider(Number::Corners, ["Square", "Round"])),
+            line("Distance from the edge", "", Control::Slider(Number::Lift, ["None", "Far"])),
         ])?;
         self.card(&[line("Hide the dock", "", Control::Choice(Number::Hide, &["Never", "Behind windows", "Always"]))])?;
+        self.starts()?;
+        self.own_picture(Place::Start, state)?;
+        let still = self.facts.settings.get(Number::Speed) == 3;
+        let accent = self.flip("Marks in the accent colour", "", Switch::MarkColor);
+        self.card(&[
+            line("Mark below open apps", "", Control::Choice(Number::Mark, &["Dot and line", "Dots", "None"])),
+            Line { off: self.facts.settings.get(Number::Mark) == 2, ..accent },
+        ])?;
         let lines = [
-            self.flip("Genie effect", "Windows pour into the dock when you minimise them.", Switch::Genie),
-            self.flip("Icons hop while an app opens", "", Switch::Hop),
+            Line { off: still, ..self.flip("Genie effect", "Windows pour into the dock when you minimise them.", Switch::Genie) },
+            Line { off: still, ..self.flip("Icons hop while an app opens", "", Switch::Hop) },
+            self.flip("Show names above icons", "", Switch::Names),
             self.flip("Show windows above an icon", "Stay on an icon for a moment to see them.", Switch::Previews),
+            self.flip("A click minimises the app in front", "", Switch::ClickAway),
             self.flip("Trash in the dock", "", Switch::Trash),
         ];
         self.card(&lines)
     }
 
-    fn bar(&mut self) -> Result<()> {
-        self.card(&[line("Background", "", Control::Slider(Number::Bar, ["See-through", "Frosted"]))])?;
+    fn bar(&mut self, state: &State) -> Result<()> {
+        self.logos()?;
+        self.own_picture(Place::Bar, state)?;
+        self.card(&[line("Show the menu bar", "", Control::Choice(Number::BarShow, &["Always", "At the top edge", "Never"]))])?;
+        self.card(&[
+            line("Size", "", Control::Slider(Number::BarSize, ["Small", "Large"])),
+            line("Background", "", Control::Slider(Number::Bar, ["See-through", "Frosted"])),
+        ])?;
         self.heading("Show in the menu bar")?;
         let has = |mut line: Line, on: bool| {
             line.off = !on;
@@ -278,7 +318,12 @@ impl Maker<'_, '_> {
         ];
         self.card(&lines)?;
         self.heading("Clock")?;
-        let lines = [self.flip("Day of the week", "", Switch::Weekday), self.flip("Date", "", Switch::Date)];
+        let lines = [
+            line("Time", "", Control::Choice(Number::BarTime, &["Like Windows", "12 hours", "24 hours"])),
+            self.flip("Seconds", "Needs a little more power.", Switch::Seconds),
+            self.flip("Day of the week", "", Switch::Weekday),
+            self.flip("Date", "", Switch::Date),
+        ];
         self.card(&lines)
     }
 
@@ -286,7 +331,9 @@ impl Maker<'_, '_> {
         let key = self.flip("Open with the Windows key", "Ctrl + Esc still opens the Windows Start menu.", Switch::WinKey);
         self.card(&[key])?;
         self.card(&[
+            line("Place", "", Control::Choice(Number::StartPlace, &["In the middle", "At the left"])),
             line("Pinned apps side by side", "", Control::Choice(Number::Columns, &["5", "6", "7", "8"])),
+            self.flip("Open with all apps", "Instead of the pinned ones.", Switch::StartAll),
             self.flip("Show recent files", "The files you opened last, below the pinned apps.", Switch::Recent),
         ])?;
         self.card(&[line("Pin an app, or take it away", "Do this in the Start menu itself.", Control::Text("Right-click the app"))])
@@ -302,6 +349,11 @@ impl Maker<'_, '_> {
             line("Size", "", Control::Choice(Number::ClockSize, &["Small", "Medium", "Large"])),
             line("Time", "", Control::Choice(Number::ClockTime, &["Like Windows", "12 hours", "24 hours"])),
             self.flip("Date", "", Switch::ClockDate),
+        ])?;
+        self.card(&[
+            line("Style", "", Control::Choice(Number::ClockGlass, &["On glass", "Only text"])),
+            line("Digits", "", Control::Choice(Number::ClockWeight, &["Thin", "Normal", "Bold"])),
+            line("Colour", "", Control::Choice(Number::ClockColor, &["Black or white", "Accent colour"])),
         ])?;
         self.card(&[
             line("Move it", "", Control::Text("Drag it on the desktop")),
@@ -362,6 +414,7 @@ impl Maker<'_, '_> {
         let u = self.k.u;
         let high = |l: &Line| match l.control {
             Control::Slider(..) => 53.0 * u,
+            Control::Hues => 53.0 * u,
             _ if !l.about.is_empty() => 51.0 * u,
             _ => 41.0 * u,
         };
@@ -408,19 +461,33 @@ impl Maker<'_, '_> {
             Control::Slider(which, ends) => self.slider(*which, *ends, Rect::new(r - 236.0 * u, area.t + 9.0 * u, 236.0 * u, 20.0 * u))?,
             Control::Choice(which, names) => self.choice(*which, names, r, area.cy())?,
             Control::Button(name, action, urgent) => {
-                let name = self.k.text(name, 12.5, 500, 200.0 * u)?;
-                let w = name.w + 26.0 * u;
-                let on = Rect::new(r - w, area.cy() - 13.0 * u, w, 26.0 * u).snapped();
-                self.k.plain(on, 13.0, if *urgent { RED } else { t.cell });
-                self.k.spot(on, 13.0, *action, Lit::Glow);
-                self.k.middle(name, on.cx(), on.cy(), if *urgent { WHITE } else { t.ink });
+                self.button(name, *action, *urgent, r, area.cy())?;
             }
+            Control::Buttons(all) => {
+                let mut r = r;
+                for (name, action) in all.iter().rev() {
+                    r = self.button(name, *action, false, r, area.cy())? - 8.0 * u;
+                }
+            }
+            Control::Hues => self.hues(Rect::new(r - 236.0 * u, area.cy() - 10.0 * u, 236.0 * u, 20.0 * u)),
             Control::Text(text) => {
                 let text = self.k.text(text, 12.5, 500, 200.0 * u)?;
                 self.k.right(text, r, area.cy(), t.dim);
             }
         }
         Ok(())
+    }
+
+    /// A button that ends at `r`. Returns where it begins.
+    fn button(&mut self, name: &str, action: Action, urgent: bool, r: f32, cy: f32) -> Result<f32> {
+        let (u, t) = (self.k.u, self.k.theme);
+        let name = self.k.text(name, 12.5, 500, 200.0 * u)?;
+        let w = name.w + 26.0 * u;
+        let on = Rect::new(r - w, cy - 13.0 * u, w, 26.0 * u).snapped();
+        self.k.plain(on, 13.0, if urgent { RED } else { t.cell });
+        self.k.spot(on, 13.0, action, Lit::Glow);
+        self.k.middle(name, on.cx(), on.cy(), if urgent { WHITE } else { t.ink });
+        Ok(on.l)
     }
 
     /// A white knob that stands out a little.
@@ -447,6 +514,26 @@ impl Maker<'_, '_> {
         self.k.left(left, track.l, y, t.dim);
         self.k.right(right, track.r, y, t.dim);
         Ok(())
+    }
+
+    /// A slider through all hues.
+    fn hues(&mut self, area: Rect) {
+        let (u, dark) = (self.k.u, self.k.theme.dark);
+        let (least, most) = Number::Hue.range();
+        let now = self.facts.settings.get(Number::Hue);
+        self.k.spot(area, 10.0, Action::Slide(Slider::Setting(Number::Hue)), Lit::No);
+        let half = area.h() / 2.0;
+        let track = Rect::around(area.cx(), area.cy(), area.w() - 8.0 * u, 7.0 * u);
+        const PARTS: u32 = 120;
+        for i in 0..PARTS {
+            // Each one reaches to the end, and the next one lies on top of it.
+            let l = track.l + (track.w() - 7.0 * u) * i as f32 / PARTS as f32;
+            self.k.plain(Rect { l, ..track }, 3.5, accent(ACCENTS.len(), i * 360 / PARTS, dark));
+        }
+        let x = area.l + half + (now - least) as f32 / (most - least) as f32 * (area.w() - 2.0 * half);
+        let knob = Rect::around(x, area.cy(), 20.0 * u, 20.0 * u);
+        self.knob(knob, 10.0);
+        self.k.plain(knob.grow(-3.0 * u), 7.0, accent(ACCENTS.len(), now, dark));
     }
 
     /// A few choices side by side. The light behind the chosen one glides.
@@ -510,26 +597,249 @@ impl Maker<'_, '_> {
         Ok(())
     }
 
-    fn accents(&mut self) -> Result<()> {
+    /// All colours as dots. The last one is the user's own, and glass can also have
+    /// none, which comes first.
+    fn colors(&mut self, title: &str, which: Number) -> Result<()> {
         let (u, t) = (self.k.u, self.k.theme);
         let area = self.ground(51.0 * u);
-        let now = self.facts.settings.get(Number::Accent);
-        let title = self.k.text("Accent colour", 13.0, 500, area.w())?;
+        let (now, last) = (self.facts.settings.get(which), which.range().1);
+        let hue = self.facts.settings.get(Number::Hue);
+        // Where the first of `ACCENTS` is.
+        let first = last - ACCENTS.len() as u32;
+        let title = self.k.text(title, 13.0, 500, area.w())?;
         self.k.left(title, area.l + 14.0 * u, area.cy() - 8.5 * u, t.ink);
-        let name = self.k.text(ACCENTS[now as usize].0, 11.5, 400, area.w())?;
+        let name = match now.checked_sub(first) {
+            None => "None",
+            Some(i) => ACCENTS.get(i as usize).map_or("Your own", |a| a.0),
+        };
+        let name = self.k.text(name, 11.5, 400, area.w())?;
         self.k.left(name, area.l + 14.0 * u, area.cy() + 8.5 * u, t.dim);
-        for (i, (_, dark, light)) in ACCENTS.into_iter().enumerate() {
-            let x = area.r - (25.0 + 29.0 * (ACCENTS.len() - 1 - i) as f32) * u;
-            let action = Action::Choose(Number::Accent, i as u32);
-            let on = self.m.ease(action, if i as u32 == now { 1.0 } else { 0.0 });
-            self.k.spot(Rect::around(x, area.cy(), 28.0 * u, 28.0 * u), 14.0, action, Lit::Glow);
-            self.k.plain(Rect::around(x, area.cy(), 19.0 * u, 19.0 * u), 9.5, if t.dark { dark } else { light });
+        for i in 0..=last {
+            let (x, y) = (area.r - (25.0 + 29.0 * (last - i) as f32) * u, area.cy());
+            let action = Action::Choose(which, i);
+            let on = self.m.ease(action, if i == now { 1.0 } else { 0.0 });
+            self.k.spot(Rect::around(x, y, 28.0 * u, 28.0 * u), 14.0, action, Lit::Glow);
+            let dot = |side: f32| Rect::around(x, y, side * u, side * u);
+            if i < first {
+                self.k.plain(dot(19.0), 9.5, t.cell);
+                let stroke = self.k.symbol("\u{E738}", 9.0)?;
+                if on < 0.5 {
+                    self.k.middle(stroke, x, y, t.dim);
+                }
+            } else if i == last {
+                // All hues around the chosen one.
+                for part in 0..8 {
+                    let (sin, cos) = (part as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                    let around = Rect::around(x + 7.3 * u * cos, y + 7.3 * u * sin, 5.6 * u, 5.6 * u);
+                    self.k.plain(around, 2.8, accent(ACCENTS.len(), part * 45, t.dark));
+                }
+                self.k.plain(dot(13.5), 6.75, accent(ACCENTS.len(), hue, t.dark));
+            } else {
+                self.k.plain(dot(19.0), 9.5, accent((i - first) as usize, hue, t.dark));
+            }
             if on > 0.01 {
-                let side = 7.0 * u * on;
-                self.k.plain(Rect::around(x, area.cy(), side, side), 3.5 * on, WHITE);
+                let color = if i < first { t.ink } else { WHITE };
+                self.k.plain(dot(7.0 * on), 3.5 * on, color);
             }
         }
         Ok(())
+    }
+
+    /// The ready-made looks, each as a small screen.
+    fn styles(&mut self) -> Result<()> {
+        let (u, t) = (self.k.u, self.k.theme);
+        let area = self.ground(104.0 * u);
+        let now = self.facts.settings.style();
+        let wide = (area.w() - 20.0 * u) / STYLES.len() as f32;
+        for (i, (name, v)) in STYLES.iter().enumerate() {
+            let on = Rect::new(area.l + 10.0 * u + i as f32 * wide + 6.0 * u, area.t + 13.0 * u, wide - 12.0 * u, 56.0 * u).snapped();
+            let chosen = now == Some(i);
+            if chosen {
+                self.k.plain(on.grow(3.0 * u), 11.0, t.accent);
+                self.k.plain(on.grow(1.2 * u), 9.2, if t.dark { [0.155, 0.155, 0.170, 1.0] } else { WHITE });
+            }
+            let (sky, far) = if t.dark { (rgb(40, 52, 96), rgb(66, 60, 128)) } else { (rgb(126, 182, 240), rgb(160, 190, 246)) };
+            self.k.plain(on, 8.0, sky);
+            self.k.plain(Rect { t: on.t + 20.0 * u, ..on }, 8.0, far);
+            let [icon, _, gap, glass, tint, corners, lift, mark, bar, size] = *v;
+            // The menu bar with the dock's sign, then the dock with its icons.
+            let strip = Rect { b: on.t + 7.0 * u * size as f32 / 100.0, ..on };
+            self.k.plain(strip, 3.0, [1.0, 1.0, 1.0, 0.04 + 0.34 * bar as f32 / 100.0]);
+            self.k.plain(Rect::new(on.l + 6.0 * u, strip.cy() - 0.8 * u, 12.0 * u, 1.6 * u), 0.8, [1.0, 1.0, 1.0, 0.85]);
+            let (side, space) = (icon as f32 * 0.23 * u, gap as f32 * 0.23 * u);
+            let high = side + 5.0 * u;
+            let b = on.b - (1.2 + 0.28 * lift as f32) * u;
+            let sheet = Rect { l: on.cx() - 2.5 * (side + space) - 1.5 * u, t: b - high, r: on.cx() + 2.5 * (side + space) + 1.5 * u, b };
+            let round = high / u * corners as f32 / 100.0;
+            self.k.plain(sheet.grow(0.7 * u), round + 0.7, [1.0, 1.0, 1.0, 0.34]);
+            let mut color = glass_color(tint, 0, if t.dark { 0.0 } else { 1.0 }, frosted(glass, 0.02, 0.30));
+            color[3] = (color[3] + 0.10).min(0.94);
+            self.k.plain(sheet, round, color);
+            for n in 0..5 {
+                let x = on.cx() + (n as f32 - 2.0) * (side + space);
+                let y = sheet.t + 1.8 * u + side / 2.0;
+                self.k.plain(Rect::around(x, y, side, side), side / u * 0.27, ACCENTS[[0, 6, 4, 2, 1][n]].1);
+                if n < 2 {
+                    let w = if mark == 0 && n == 0 { 3.4 } else { 1.3 };
+                    self.k.plain(Rect::around(x, y + side / 2.0 + 1.5 * u, w * u, 1.3 * u), 0.65, [1.0, 1.0, 1.0, 0.85]);
+                }
+            }
+            self.k.spot(Rect { b: area.b - 8.0 * u, ..on }, 8.0, Action::Style(i), Lit::No);
+            let name = self.k.text(name, 12.0, if chosen { 650 } else { 450 }, on.w())?;
+            self.k.middle(name, on.cx(), on.b + 15.0 * u, t.ink);
+        }
+        Ok(())
+    }
+
+    /// Signs to choose from, side by side below a title. `draw` puts one of them on
+    /// its tile.
+    #[allow(clippy::type_complexity)]
+    fn signs(&mut self, title: &str, which: Number, order: &[usize], side: f32, draw: &dyn Fn(&mut Self, usize, Rect, bool) -> Result<Action>) -> Result<()> {
+        let (u, t) = (self.k.u, self.k.theme);
+        let area = self.ground((side + 49.0) * u);
+        let now = self.facts.settings.get(which) as usize;
+        let title = self.k.text(title, 13.0, 500, area.w())?;
+        self.k.left(title, area.l + 14.0 * u, area.t + 17.0 * u, t.ink);
+        if self.facts.own[if which == Number::Logo { 0 } else { 1 }].is_none() {
+            let hint = self.k.text("+ is for a picture of your own", 11.5, 400, area.w())?;
+            let x = area.r - 14.0 * u - hint.w;
+            self.k.left(hint, x, area.t + 17.0 * u, t.dim);
+        }
+        let step = ((area.w() - 28.0 * u - side * u) / (order.len() - 1).max(1) as f32).min((side + 12.0) * u);
+        for (n, i) in order.iter().copied().enumerate() {
+            let on = Rect::new(area.l + 14.0 * u + n as f32 * step, area.t + 34.0 * u, side * u, side * u).snapped();
+            let radius = side * 0.28;
+            let chosen = self.m.ease(Action::Choose(which, i as u32), if i == now { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
+            if chosen > 0.01 {
+                self.k.plain(on.grow(3.4 * u), radius + 3.4, alpha(t.accent, chosen));
+                let card = if t.dark { [0.155, 0.155, 0.170, chosen] } else { [1.0, 1.0, 1.0, chosen] };
+                self.k.plain(on.grow(1.5 * u), radius + 1.5, card);
+            }
+            let action = draw(self, i, on, i == now)?;
+            self.k.spot(on, radius, action, Lit::Glow);
+        }
+        Ok(())
+    }
+
+    /// What is at the left end of the menu bar.
+    fn logos(&mut self) -> Result<()> {
+        // The user's own and nothing at all come last.
+        let (mut order, last): (Vec<usize>, Vec<usize>) = (0..LOGOS.len()).partition(|i| !matches!(LOGOS[*i], Logo::Own | Logo::None));
+        order.extend(last);
+        let own = self.facts.own[0].clone();
+        let plain = self.facts.settings.is(Switch::LogoPlain);
+        self.signs("Icon at the top left", Number::Logo, &order, 26.0, &|p, i, on, chosen| {
+            let (u, t) = (p.k.u, p.k.theme);
+            if LOGOS[i] != Logo::Own {
+                p.k.plain(on, 7.3, if chosen { t.accent } else { t.cell });
+            }
+            let ink = if chosen { WHITE } else { t.ink };
+            let bar = |p: &mut Self, x: f32, y: f32, w: f32, h: f32, r: f32| p.k.plain(Rect::new(on.cx() + x * u, on.cy() + y * u, w * u, h * u), r, ink);
+            match LOGOS[i] {
+                Logo::Dock => {
+                    for (x, side) in [(-7.9, 4.7), (-2.5, 7.8), (6.0, 4.7)] {
+                        bar(p, x - if side > 5.0 { 0.0 } else { 0.3 }, 2.6 - side, side, side, 1.5);
+                    }
+                    bar(p, -9.2, 4.3, 18.4, 1.5, 0.7);
+                }
+                Logo::Windows => {
+                    for (x, y) in [(-6.4, -6.4), (0.4, -6.4), (-6.4, 0.4), (0.4, 0.4)] {
+                        bar(p, x, y, 6.0, 6.0, 0.3);
+                    }
+                }
+                Logo::Symbol(s) => {
+                    let sign = p.k.symbol(s, 14.0)?;
+                    p.k.middle(sign, on.cx(), on.cy(), ink);
+                }
+                Logo::None => {
+                    let sign = p.k.symbol("\u{E738}", 11.0)?;
+                    p.k.middle(sign, on.cx(), on.cy(), alpha(ink, 0.6));
+                }
+                Logo::Own => return p.own_sign(own.as_ref(), Place::Bar, Number::Logo, i, on, if plain { ink } else { WHITE }),
+            }
+            Ok(Action::Choose(Number::Logo, i as u32))
+        })
+    }
+
+    /// What the Start button shows.
+    fn starts(&mut self) -> Result<()> {
+        let (mut order, last): (Vec<usize>, Vec<usize>) = (0..STARTS.len()).partition(|i| STARTS[*i] != Start::Own);
+        order.extend(last);
+        let own = self.facts.own[1].clone();
+        let accent = self.facts.settings.is(Switch::StartColor);
+        self.signs("Start button", Number::StartIcon, &order, 38.0, &|p, i, on, _| {
+            let (u, t) = (p.k.u, p.k.theme);
+            if STARTS[i] == Start::Own {
+                return p.own_sign(own.as_ref(), Place::Start, Number::StartIcon, i, on, WHITE);
+            }
+            let blue: Color = std::array::from_fn(|c| (BLUE[0][c] + BLUE[1][c]) / 2.0);
+            p.k.plain(on, 10.6, if accent { t.accent } else { blue });
+            // As `art::start` draws it, where the tile is 256 wide.
+            let s = on.w() / 256.0;
+            let bar = |p: &mut Self, x: f32, y: f32, w: f32, h: f32, r: f32| p.k.plain(Rect::new(on.l + x * s, on.t + y * s, w * s, h * s), r * s / u, WHITE);
+            match STARTS[i] {
+                Start::Windows => [(62.0, 62.0), (131.0, 62.0), (62.0, 131.0), (131.0, 131.0)].into_iter().for_each(|(x, y)| bar(p, x, y, 63.0, 63.0, 5.0)),
+                Start::Dots => (0..9).for_each(|n| bar(p, 59.0 + (n % 3) as f32 * 52.0, 59.0 + (n / 3) as f32 * 52.0, 34.0, 34.0, 17.0)),
+                Start::Dock => {
+                    for (x, side) in [(50.0, 38.0), (96.0, 64.0), (168.0, 38.0)] {
+                        bar(p, x, 153.0 - side, side, side, side * 0.28);
+                    }
+                    bar(p, 52.0, 164.0, 152.0, 12.0, 6.0);
+                }
+                _ => [(66.0, 66.0), (132.0, 66.0), (66.0, 132.0), (132.0, 132.0)].into_iter().for_each(|(x, y)| bar(p, x, y, 58.0, 58.0, 14.0)),
+            }
+            Ok(Action::Choose(Number::StartIcon, i as u32))
+        })
+    }
+
+    /// The tile for the user's own picture. Without one yet, a click asks for it.
+    fn own_sign(&mut self, own: Option<&Own>, place: Place, which: Number, i: usize, on: Rect, color: Color) -> Result<Action> {
+        let (u, t) = (self.k.u, self.k.theme);
+        let Some(own) = own else {
+            self.k.plain(on, on.w() / u * 0.28, t.cell);
+            let sign = self.k.symbol("\u{E710}", 11.0)?;
+            self.k.middle(sign, on.cx(), on.cy(), t.ink);
+            return Ok(Action::Picture(place));
+        };
+        if place == Place::Bar {
+            self.k.plain(on, on.w() / u * 0.28, if color == WHITE || self.facts.settings.get(which) as usize != i { t.cell } else { t.accent });
+        }
+        let inside = on.grow(if place == Place::Bar { -3.0 * u } else { 0.0 });
+        match &own.plain {
+            Some(plain) if color != WHITE || place == Place::Bar && self.facts.settings.is(Switch::LogoPlain) => self.k.tinted(inside, plain.clone(), color),
+            _ => self.k.image(inside, own.picture.clone(), 0.0),
+        }
+        Ok(Action::Choose(which, i as u32))
+    }
+
+    /// What can be done with the user's own picture, if that is chosen.
+    fn own_picture(&mut self, place: Place, state: &State) -> Result<()> {
+        let s = &self.facts.settings;
+        let (at, chosen) = match place {
+            Place::Start => (1, STARTS[s.get(Number::StartIcon) as usize] == Start::Own),
+            _ => (0, LOGOS[s.get(Number::Logo) as usize] == Logo::Own),
+        };
+        let mut lines = Vec::new();
+        if state.bad == Some(place) {
+            lines.push(line("This file could not be used", "Try another picture, for example a PNG or JPG file.", Control::Button("Choose…", Action::Picture(place), false)));
+        } else if chosen {
+            let about = "The dock keeps a small copy of it, only on this PC.";
+            lines.push(match &self.facts.own[at] {
+                Some(_) => line("Your picture", about, Control::Buttons([("Remove", Action::NoPicture(place)), ("Change…", Action::Picture(place))])),
+                None => line("Your picture", "It is not there any more.", Control::Button("Choose…", Action::Picture(place), false)),
+            });
+        }
+        if let (Place::Bar, true, Some(own)) = (place, chosen, &self.facts.own[0]) {
+            let plain = self.flip("In the colour of the text", "For pictures with a see-through background.", Switch::LogoPlain);
+            lines.push(Line { off: own.plain.is_none(), ..plain });
+        }
+        if place == Place::Start && !chosen {
+            lines.push(self.flip("Start button in the accent colour", "", Switch::StartColor));
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        self.card(&lines)
     }
 
     // -----------------------------------------------------------------------
@@ -544,6 +854,10 @@ impl Maker<'_, '_> {
             p.k.left(text, area.l + 14.0 * u, area.cy(), t.dim);
             Ok(())
         };
+        if let Some(place @ Place::App(_)) = state.bad {
+            let button = Control::Button("Choose…", Action::Picture(place), false);
+            self.card(&[line("This file could not be used", "Try another picture, for example a PNG or JPG file.", button)])?;
+        }
         if facts.pins.is_empty() {
             note(self, "No apps yet. Add some below.")?;
         } else {
@@ -552,13 +866,24 @@ impl Maker<'_, '_> {
             for (i, app) in facts.pins.iter().enumerate() {
                 let row = Rect::new(area.l, area.t + i as f32 * high, area.w(), high);
                 if self.app(row, i, app)? {
-                    self.round(row.r - 26.0 * u, row.cy(), "\u{E738}", Action::Unpin(app.0), true)?;
-                    self.round(row.r - 58.0 * u, row.cy(), "\u{E70D}", Action::Shift(app.0, 1), i < last)?;
-                    self.round(row.r - 86.0 * u, row.cy(), "\u{E70E}", Action::Shift(app.0, -1), i > 0)?;
+                    self.round(row.r - 26.0 * u, row.cy(), "\u{E738}", Action::Unpin(app.number), true)?;
+                    self.round(row.r - 58.0 * u, row.cy(), "\u{E70D}", Action::Shift(app.number, 1), i < last)?;
+                    self.round(row.r - 86.0 * u, row.cy(), "\u{E70E}", Action::Shift(app.number, -1), i > 0)?;
+                    // Another picture for it, and back to its own.
+                    self.round(row.r - 118.0 * u, row.cy(), "\u{E8B9}", Action::Picture(Place::App(app.number)), true)?;
+                    if app.own {
+                        self.round(row.r - 146.0 * u, row.cy(), "\u{E7A7}", Action::NoPicture(Place::App(app.number)), true)?;
+                    }
                 }
             }
         }
 
+        if !facts.pins.is_empty() {
+            let text = self.k.text("The picture button gives an app another icon.", 11.5, 400, self.w)?;
+            self.y -= 4.0 * u;
+            self.k.left(text, self.l + 4.0 * u, self.y + 4.0 * u, t.dim);
+            self.y += 20.0 * u;
+        }
         self.heading("Add an app")?;
         let field = Rect::new(self.l, self.y, self.w, 32.0 * u).snapped();
         self.y = field.b + 9.0 * u;
@@ -585,14 +910,14 @@ impl Maker<'_, '_> {
         for (i, app) in facts.others.iter().enumerate() {
             let row = Rect::new(area.l, area.t + i as f32 * high, area.w(), high);
             if self.app(row, i, app)? {
-                self.round(row.r - 26.0 * u, row.cy(), "\u{E710}", Action::Keep(app.0 as usize), true)?;
+                self.round(row.r - 26.0 * u, row.cy(), "\u{E710}", Action::Keep(app.number as usize), true)?;
             }
         }
         Ok(())
     }
 
     /// An app in a list. Returns `false` if it cannot be seen.
-    fn app(&mut self, row: Rect, i: usize, (_, name, icon): &Shown) -> Result<bool> {
+    fn app(&mut self, row: Rect, i: usize, Shown { name, icon, .. }: &Shown) -> Result<bool> {
         if row.b < self.seen.0 || row.t > self.seen.1 {
             return Ok(false);
         }
@@ -605,7 +930,7 @@ impl Maker<'_, '_> {
             Some(icon) => self.k.image(on, icon.clone(), 0.0),
             None => self.k.plain(on, 7.0, t.cell),
         }
-        let name = self.k.text(name, 13.0, 500, row.w() - 170.0 * u)?;
+        let name = self.k.text(name, 13.0, 500, row.w() - 210.0 * u)?;
         self.k.left(name, on.r + 11.0 * u, row.cy(), t.ink);
         Ok(true)
     }
